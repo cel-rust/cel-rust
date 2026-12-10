@@ -209,6 +209,15 @@ impl Env {
             .with_macros(Arc::clone(&self.macros))
     }
 
+    /// [`Env::parser`] for the Pratt parser.
+    #[cfg(feature = "parser_pratt")]
+    #[doc(hidden)]
+    pub fn pratt_parser(&self) -> crate::parser::PrattParser {
+        crate::parser::PrattParser::new()
+            .enable_optional_syntax(self.optional)
+            .with_macros(Arc::clone(&self.macros))
+    }
+
     /// Compiles `source` into a [`Program`], expanding the macros of this
     /// environment: the standard ones of [`Env::stdlib`], and those added with
     /// [`Env::add_macro`], by extensions included.
@@ -861,6 +870,28 @@ mod tests {
         );
         let as_written = Env::default().parser().parse(source).unwrap();
         assert!(matches!(as_written.expr, Expr::Call(_)), "{as_written:?}");
+    }
+
+    #[cfg(feature = "parser_pratt")]
+    #[test]
+    fn its_pratt_parser_expands_the_macros_of_the_env_only() {
+        use crate::common::ast::Expr;
+
+        let source = "{'a': 1}.all(k, v, v > 0)";
+        let mut env = Env::stdlib();
+        env.add_extension(crate::extensions::two_var_comprehensions)
+            .unwrap();
+        let expanded = env.pratt_parser().parse(source).unwrap();
+        assert!(
+            matches!(expanded.expr, Expr::Comprehension(_)),
+            "{expanded:?}"
+        );
+        assert_eq!(expanded, env.parser().parse(source).unwrap());
+        let as_written = Env::default().pratt_parser().parse(source).unwrap();
+        assert!(matches!(as_written.expr, Expr::Call(_)), "{as_written:?}");
+        assert!(env.pratt_parser().enable_optional_syntax);
+        let off = Env::default().with_optional_support(false);
+        assert!(!off.pratt_parser().enable_optional_syntax);
     }
 
     fn first_arg(
