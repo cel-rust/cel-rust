@@ -1516,7 +1516,6 @@ mod type_parameters_in_type_type {
 }
 
 // Section: empty_range_nested_comprehensions
-// An empty iteration range gives the iteration variable a free type
 mod empty_range_nested_comprehensions {
     use conformance::runner::run_test;
     use dedent::dedent;
@@ -1561,8 +1560,9 @@ mod empty_range_nested_comprehensions {
     fn empty_range_nested_comprehension_before_constraint() {
         run_test(&dedent!(
             r#"
-                description: "Inner comprehension widens the outer element type to dyn, so the "
-                             "subsequent int comparison is legal."
+                description:
+                  "Inner comprehension widens the outer element type to dyn, so the "
+                  "subsequent int comparison is legal."
                 expr: "[].all(x, x.all(y, y == 1) && x == 1)"
                 typed_result {
                   result { bool_value: true }
@@ -1578,8 +1578,9 @@ mod empty_range_nested_comprehensions {
     fn empty_range_nested_comprehension_boolean_map() {
         run_test(&dedent!(
             r#"
-                description: "Inner comprehension body produces bool, so the expression deduces to "
-                             "list(list(bool)) even though the range variable is widened to dyn."
+                description:
+                  "Inner comprehension body produces bool, so the expression deduces to "
+                  "list(list(bool)) even though the range variable is widened to dyn."
                 check_only: true
                 expr: "[].map(i, i.map(j, j > 1))"
                 typed_result {
@@ -1597,8 +1598,9 @@ mod empty_range_nested_comprehensions {
     fn empty_range_nested_comprehension_equality() {
         run_test(&dedent!(
             r#"
-                description: "Inner comprehension widens the outer element type to dyn and deduces "
-                             "list(list(bool)), which is comparable with [[]] (list(list(dyn)))."
+                description:
+                  "Inner comprehension widens the outer element type to dyn and deduces "
+                  "list(list(bool)), which is comparable with [[]] (list(list(dyn)))."
                 expr: "[].map(i, i.map(j, j > 1)) == [[]]"
                 typed_result {
                   result { bool_value: false }

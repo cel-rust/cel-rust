@@ -397,7 +397,8 @@ mod transformlist {
         run_test(&dedent!(
             r#"
                 expr: "[3].transformList(i, v, v * v + i)"
-                value: { list_value {
+                value: {
+                  list_value {
                     values: { int64_value: 9 }
                   }
                 }
@@ -411,7 +412,8 @@ mod transformlist {
         run_test(&dedent!(
             r#"
                 expr: "[3].transformList(i, v, i == 0 && v == 3, v * v + i)"
-                value: { list_value {
+                value: {
+                  list_value {
                     values: { int64_value: 9 }
                   }
                 }
@@ -425,7 +427,8 @@ mod transformlist {
         run_test(&dedent!(
             r#"
                 expr: "[2, 4, 6].transformList(i, v, v / 2 + i)"
-                value: { list_value {
+                value: {
+                  list_value {
                     values: { int64_value: 1 }
                     values: { int64_value: 3 }
                     values: { int64_value: 5 }
@@ -441,7 +444,8 @@ mod transformlist {
         run_test(&dedent!(
             r#"
                 expr: "[2, 4, 6].transformList(i, v, i != 1 && v != 4, v / 2 + i)"
-                value: { list_value {
+                value: {
+                  list_value {
                     values: { int64_value: 1 }
                     values: { int64_value: 5 }
                   }

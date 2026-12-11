@@ -6,7 +6,8 @@ license = "MIT"
 rust-version = "1.86.0"
 
 [package.metadata.generate]
-cel_spec_version = "v0.26.0"
+cel_spec_version = "v0.27.0"
+cel_conformance_version = "v0.1.0"
 
 [features]
 skip-version-check = []

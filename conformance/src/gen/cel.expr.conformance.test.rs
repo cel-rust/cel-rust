@@ -188,8 +188,8 @@ pub struct TestCase {
     #[prost(map = "string, message", tag = "5")]
     pub input: ::std::collections::HashMap<::prost::alloc::string::String, InputValue>,
     /// Input in the form of a context proto for the test case.
-    /// Note: Only one of `input_bindings` and `input_context` can be provided. Providing
-    /// both should result in an error.
+    /// Note: Only one of `input_bindings` and `input_context` can be provided.
+    /// Providing both should result in an error.
     #[prost(message, optional, tag = "6")]
     pub input_context: ::core::option::Option<InputContext>,
     /// Expected result of the test case.

@@ -73,6 +73,7 @@ mod conditional {
 }
 
 // Section: AND
+// Tests for logical AND.
 mod and {
     use conformance::runner::run_test;
     use dedent::dedent;
@@ -209,6 +210,7 @@ mod and {
 }
 
 // Section: OR
+// Tests for logical OR
 mod or {
     use conformance::runner::run_test;
     use dedent::dedent;

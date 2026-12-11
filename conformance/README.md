@@ -1,6 +1,6 @@
 # CEL Conformance Tests
 
-This crate provides a test harness for running the official CEL conformance tests from the [cel-spec](https://github.com/google/cel-spec) repository against the cel-rust implementation.
+This crate provides a test harness for running the official CEL conformance tests from the [cel-conformance](https://github.com/cel-expr/cel-conformance) repository against the cel-rust implementation. The core protos the tests import (`checked`, `eval`, `value`) come from [cel-spec](https://github.com/cel-expr/cel-spec).
 
 ## Running the Tests
 
@@ -12,8 +12,9 @@ cargo test -p conformance
 
 ## Updating conformance tests
 
-The targeted cel-spec version is defined in Cargo.toml `[package.metadata.generate]`. To change the version,
-edit the value and run
+The targeted versions are defined in Cargo.toml `[package.metadata.generate]`: `cel_conformance_version`
+for the tests and test protos, `cel_spec_version` for the core protos (v0.27.0 or later, since earlier
+releases still carry the test protos). To change a version, edit the value and run
 
 ```bash
 cargo run -p conformance --features skip-version-check --bin generate
