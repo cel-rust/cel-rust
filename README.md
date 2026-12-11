@@ -107,6 +107,21 @@ assert_eq!(program.execute(&context), Ok(true.into()));
 Custom functions can poll the handle through `FunctionContext::is_interrupted()` to return early from
 long-running work.
 
+### Date and time migration
+
+The default `datetime` feature replaces the former `chrono` feature. Timestamp and duration values
+now use `cel::datetime::Timestamp` and `time::Duration` rather than Chrono types. Convert a
+`time::OffsetDateTime` with `.into()`, or parse a `cel::datetime::Timestamp` from RFC 3339 text.
+`CelTimestamp::inner()` and `into_inner()` return the CEL timestamp type; custom function arguments
+and the `cel::Timestamp` and `cel::Duration` serialization wrappers use the new types as well.
+
+The timestamp wrapper retains leap seconds; its `as_offset_datetime()` represents one as the
+preceding second with the same fractional part. Formatting an offset containing seconds uses UTC,
+because RFC 3339 cannot represent such an offset. Named time zones use the bundled `time-tz`
+database; beyond its final transition, the last known offset remains in effect.
+`time` and the `time-tz` prerelease are pinned for Rust 1.86 compatibility; newer releases
+require a newer compiler.
+
 ## Goals
 
 This project aims to be a fully conformant Rust implementation of the

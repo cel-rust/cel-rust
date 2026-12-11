@@ -73,10 +73,10 @@ body:
     id: features
     attributes:
       label: Cargo features enabled
-      description: Default is `regex` + `chrono`.
+      description: Default is `regex` + `datetime`.
       options:
         - label: regex
-        - label: chrono
+        - label: datetime
         - label: json
         - label: bytes
         - label: parser_pratt (experimental hand-written parser)

@@ -1,47 +1,41 @@
 use crate::common::traits::{Adder, Comparer, Subtractor, Zeroer};
 use crate::common::types::{CelDuration, CelInt, CelString, Type};
 use crate::common::value::{CowVal, StaticVal, Val};
+use crate::datetime::Timestamp as DateTime;
 use crate::{ExecutionError, Value};
-use chrono::Datelike;
-use chrono::{TimeZone, Timelike};
 use std::any::Any;
 use std::cmp::Ordering;
-use std::sync::LazyLock;
+use time::UtcOffset;
+use time_tz::ToTimezone;
 
 /// A CEL `google.protobuf.Timestamp`, of type
-/// [`TIMESTAMP_TYPE`](super::TIMESTAMP_TYPE): a [`chrono::DateTime`] with a
-/// fixed offset.
+/// [`TIMESTAMP_TYPE`](super::TIMESTAMP_TYPE).
 ///
 /// A `duration` adds to and subtracts from it, and subtracting another
 /// `timestamp` yields a `duration`. A `timestamp` must lie between years 1
 /// and 9999, as the spec requires, so an operation whose result doesn't
 /// fails. It only compares, and is only equal, to another `timestamp`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Timestamp(chrono::DateTime<chrono::FixedOffset>);
+pub struct Timestamp(DateTime);
 
 impl Timestamp {
-    /// The [`chrono::DateTime`].
-    pub fn into_inner(self) -> chrono::DateTime<chrono::FixedOffset> {
+    /// The underlying CEL timestamp.
+    pub fn into_inner(self) -> DateTime {
         self.0
     }
 
-    /// A reference to the [`chrono::DateTime`].
-    pub fn inner(&self) -> &chrono::DateTime<chrono::FixedOffset> {
+    /// A reference to the underlying CEL timestamp.
+    pub fn inner(&self) -> &DateTime {
         &self.0
     }
 
     /// Formats like cel-go's `Timestamp.ConvertToType(StringType)`: UTC,
     /// always `Z`, and a trimmed fractional part (dropped when it's zero).
-    pub(crate) fn to_rfc3339_nano(&self) -> String {
-        let utc = self.0.with_timezone(&chrono::Utc);
-        let nanos = utc.timestamp_subsec_nanos() % 1_000_000_000;
-        let base = utc.format("%Y-%m-%dT%H:%M:%S");
-        if nanos == 0 {
-            format!("{base}Z")
-        } else {
-            let frac = format!("{nanos:09}");
-            format!("{base}.{}Z", frac.trim_end_matches('0'))
-        }
+    pub(crate) fn to_rfc3339_nano(&self) -> Result<String, ExecutionError> {
+        self.0
+            .checked_to_offset(UtcOffset::UTC)
+            .and_then(|utc| utc.to_rfc3339())
+            .ok_or_else(|| ExecutionError::function_error("timestamp", "timestamp out of range"))
     }
 }
 
@@ -99,50 +93,31 @@ impl StaticVal for Timestamp {}
 /// Timestamp values are limited to the range of values which can be serialized as a string:
 /// `["0001-01-01T00:00:00Z", "9999-12-31T23:59:59.999999999Z"]`. Since the max is a smaller
 /// and the min is a larger timestamp than what is possible to represent with
-/// [`chrono::DateTime`],
-/// we need to perform our own spec-compliant overflow checks.
+/// the backend, so we perform our own spec-compliant overflow checks.
 ///
 /// <https://github.com/google/cel-spec/blob/master/doc/langdef.md#overflow>
-static MAX_TIMESTAMP: LazyLock<chrono::DateTime<chrono::FixedOffset>> = LazyLock::new(|| {
-    let naive = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
-        .unwrap()
-        .and_hms_nano_opt(23, 59, 59, 999_999_999)
-        .unwrap();
-    chrono::FixedOffset::east_opt(0)
-        .unwrap()
-        .from_utc_datetime(&naive)
-});
-
-static MIN_TIMESTAMP: LazyLock<chrono::DateTime<chrono::FixedOffset>> = LazyLock::new(|| {
-    let naive = chrono::NaiveDate::from_ymd_opt(1, 1, 1)
-        .unwrap()
-        .and_hms_opt(0, 0, 0)
-        .unwrap();
-    chrono::FixedOffset::east_opt(0)
-        .unwrap()
-        .from_utc_datetime(&naive)
-});
+const MAX_TIMESTAMP: i64 = 253_402_300_799;
+const MIN_TIMESTAMP: i64 = -62_135_596_800;
 
 /// Whether `ts` lies within CEL's range, [`MIN_TIMESTAMP`] to
 /// [`MAX_TIMESTAMP`].
-fn in_range(ts: &chrono::DateTime<chrono::FixedOffset>) -> bool {
-    (*MIN_TIMESTAMP..=*MAX_TIMESTAMP).contains(ts)
+pub(crate) fn in_range(ts: &DateTime) -> bool {
+    let seconds = ts.as_offset_datetime().unix_timestamp();
+    (MIN_TIMESTAMP..=MAX_TIMESTAMP).contains(&seconds)
+        && !(seconds == MAX_TIMESTAMP && ts.is_leap_second())
 }
 
 impl Timestamp {
     /// `self` moved by `d` with `shift`, or an `op` overflow when the result
-    /// is past CEL's range, or past chrono's, which a timestamp or duration
+    /// is past CEL's range, or past the backend's, which a timestamp or duration
     /// from the host can reach.
     fn shifted(
         &self,
         op: &'static str,
         d: &CelDuration,
-        shift: fn(
-            &chrono::DateTime<chrono::FixedOffset>,
-            chrono::Duration,
-        ) -> Option<chrono::DateTime<chrono::FixedOffset>>,
+        shift: fn(DateTime, time::Duration) -> Option<DateTime>,
     ) -> Result<Self, ExecutionError> {
-        shift(&self.0, *d.inner())
+        shift(self.0, *d.inner())
             .filter(in_range)
             .map(Self)
             .ok_or_else(|| {
@@ -161,7 +136,7 @@ impl Adder for Timestamp {
         Self: 'v,
     {
         if let Some(rhs) = rhs.downcast_ref::<CelDuration>() {
-            let result = self.shifted("add", rhs, |ts, d| ts.checked_add_signed(d))?;
+            let result = self.shifted("add", rhs, DateTime::checked_add)?;
             Ok(CowVal::owned(result))
         } else {
             Err(ExecutionError::UnsupportedBinaryOperator(
@@ -189,10 +164,16 @@ impl Subtractor for Timestamp {
         Self: 'v,
     {
         if let Some(rhs) = rhs.downcast_ref::<CelDuration>() {
-            let result = self.shifted("sub", rhs, |ts, d| ts.checked_sub_signed(d))?;
+            let result = self.shifted("sub", rhs, DateTime::checked_sub)?;
             Ok(CowVal::owned(result))
         } else if let Some(rhs) = rhs.downcast_ref::<Self>() {
-            let result = self.0.signed_duration_since(rhs.inner());
+            let result = self.0.duration_since(*rhs.inner()).ok_or_else(|| {
+                ExecutionError::Overflow(
+                    "sub",
+                    (self as &dyn Val).try_into().unwrap_or(Value::Null),
+                    (rhs as &dyn Val).try_into().unwrap_or(Value::Null),
+                )
+            })?;
             if crate::common::types::duration::out_of_range(&result) {
                 return Err(ExecutionError::Overflow(
                     "sub",
@@ -213,23 +194,23 @@ impl Subtractor for Timestamp {
 
 impl Zeroer for Timestamp {
     fn is_zero_value(&self) -> bool {
-        self.0.timestamp_nanos_opt().is_some_and(|ns| ns == 0)
+        self.0.as_offset_datetime().unix_timestamp_nanos() == 0 && !self.0.is_leap_second()
     }
 }
 
-impl From<chrono::DateTime<chrono::FixedOffset>> for Timestamp {
-    fn from(system_time: chrono::DateTime<chrono::FixedOffset>) -> Self {
+impl From<DateTime> for Timestamp {
+    fn from(system_time: DateTime) -> Self {
         Self(system_time)
     }
 }
 
-impl From<Timestamp> for chrono::DateTime<chrono::FixedOffset> {
+impl From<Timestamp> for DateTime {
     fn from(timestamp: Timestamp) -> Self {
         timestamp.0
     }
 }
 
-impl<'v> TryFrom<Box<dyn Val + 'v>> for chrono::DateTime<chrono::FixedOffset> {
+impl<'v> TryFrom<Box<dyn Val + 'v>> for DateTime {
     type Error = Box<dyn Val + 'v>;
 
     fn try_from(value: Box<dyn Val + 'v>) -> Result<Self, Self::Error> {
@@ -240,7 +221,7 @@ impl<'v> TryFrom<Box<dyn Val + 'v>> for chrono::DateTime<chrono::FixedOffset> {
     }
 }
 
-impl<'a, 'v> TryFrom<&'a (dyn Val + 'v)> for &'a chrono::DateTime<chrono::FixedOffset> {
+impl<'a, 'v> TryFrom<&'a (dyn Val + 'v)> for &'a DateTime {
     type Error = &'a (dyn Val + 'v);
 
     fn try_from(value: &'a (dyn Val + 'v)) -> Result<Self, Self::Error> {
@@ -252,58 +233,67 @@ impl<'a, 'v> TryFrom<&'a (dyn Val + 'v)> for &'a chrono::DateTime<chrono::FixedO
 }
 
 fn milliseconds(this: &Timestamp) -> CelInt {
-    CelInt::from(this.inner().timestamp_subsec_millis() as i64)
+    CelInt::from((this.inner().as_offset_datetime().nanosecond() / 1_000_000) as i64)
 }
 
 fn seconds(this: &Timestamp) -> CelInt {
-    CelInt::from(this.inner().second() as i64)
+    CelInt::from(this.inner().as_offset_datetime().second() as i64)
 }
 
 fn minutes(this: &Timestamp) -> CelInt {
-    CelInt::from(this.inner().minute() as i64)
+    CelInt::from(this.inner().as_offset_datetime().minute() as i64)
 }
 
 fn hours(this: &Timestamp) -> CelInt {
-    CelInt::from(this.inner().hour() as i64)
+    CelInt::from(this.inner().as_offset_datetime().hour() as i64)
 }
 
 fn day_of_week(this: &Timestamp) -> CelInt {
-    CelInt::from(this.inner().weekday().num_days_from_sunday() as i64)
+    CelInt::from(
+        this.inner()
+            .as_offset_datetime()
+            .weekday()
+            .number_days_from_sunday() as i64,
+    )
 }
 
 fn date(this: &Timestamp) -> CelInt {
-    CelInt::from(this.inner().day() as i64)
+    CelInt::from(this.inner().as_offset_datetime().day() as i64)
 }
 
 fn day_of_month(this: &Timestamp) -> CelInt {
-    CelInt::from(this.inner().day0() as i64)
+    CelInt::from(this.inner().as_offset_datetime().day() as i64 - 1)
 }
 
 fn day_of_year(this: &Timestamp) -> CelInt {
-    CelInt::from(this.inner().ordinal0() as i64)
+    CelInt::from(this.inner().as_offset_datetime().ordinal() as i64 - 1)
 }
 
 fn month(this: &Timestamp) -> CelInt {
-    CelInt::from(this.inner().month0() as i64)
+    CelInt::from(u8::from(this.inner().as_offset_datetime().month()) as i64 - 1)
 }
 
 fn full_year(this: &Timestamp) -> CelInt {
-    CelInt::from(this.inner().year() as i64)
+    CelInt::from(this.inner().as_offset_datetime().year() as i64)
 }
 
 /// Mirrors cel-go's `timeZone`: an IANA name, or a `[+-]HH:MM` offset when there is a colon.
 fn in_time_zone(this: &Timestamp, tz: &CelString<'_>) -> Result<Timestamp, ExecutionError> {
     let tz = tz.inner();
     let err = |e: &dyn std::fmt::Display| ExecutionError::function_error("timezone", e);
-    let dt = this.inner();
+    let dt = *this.inner();
     let Some((hours, minutes)) = tz.split_once(':') else {
-        let zone = if tz.is_empty() {
-            chrono_tz::UTC
-        } else {
-            tz.parse::<chrono_tz::Tz>()
-                .map_err(|_| err(&format!("unknown time zone {tz}")))?
-        };
-        return Ok(dt.with_timezone(&zone).fixed_offset().into());
+        let tz = if tz.is_empty() { "UTC" } else { tz };
+        let zone = time_tz::timezones::get_by_name(tz)
+            .ok_or_else(|| err(&format!("unknown time zone {tz}")))?;
+        let local = dt
+            .as_offset_datetime()
+            .checked_to_timezone(zone)
+            .ok_or_else(|| err(&"timestamp out of range"))?;
+        return dt
+            .checked_to_offset(local.offset())
+            .map(Timestamp::from)
+            .ok_or_else(|| err(&"timestamp out of range"));
     };
     let hr: i32 = hours.parse().map_err(|e| err(&e))?;
     let min: i32 = minutes.parse().map_err(|e| err(&e))?;
@@ -322,16 +312,20 @@ fn in_time_zone(this: &Timestamp, tz: &CelString<'_>) -> Result<Timestamp, Execu
     } else {
         hr * 60 + min
     };
-    let offset = chrono::FixedOffset::east_opt(offset * 60).ok_or_else(|| err(&tz))?;
-    Ok(dt.with_timezone(&offset).into())
+    let offset = UtcOffset::from_whole_seconds(offset * 60).map_err(|e| err(&e))?;
+    dt.checked_to_offset(offset)
+        .map(Timestamp::from)
+        .ok_or_else(|| err(&"timestamp out of range"))
 }
 
 /// Without a time zone the spec reads the fields in UTC, whatever offset the
 /// timestamp was written with.
 macro_rules! in_utc {
     ($($name:ident => $get:ident),* $(,)?) => {$(
-        fn $name(this: &Timestamp) -> CelInt {
-            $get(&this.inner().with_timezone(&chrono::Utc).fixed_offset().into())
+        fn $name(this: &Timestamp) -> Result<CelInt, ExecutionError> {
+            let utc = this.inner().checked_to_offset(UtcOffset::UTC)
+                .ok_or_else(|| ExecutionError::function_error("timestamp", "timestamp out of range"))?;
+            Ok($get(&utc.into()))
         }
     )*};
 }
@@ -371,9 +365,11 @@ with_time_zone! {
 }
 
 fn timestamp_from_string(this: &CelString<'_>) -> Result<Timestamp, ExecutionError> {
-    let ts = chrono::DateTime::parse_from_rfc3339(this.inner())
+    let ts = this
+        .inner()
+        .parse::<DateTime>()
         .map_err(|e| ExecutionError::function_error("timestamp", e.to_string().as_str()))?;
-    if ts > *MAX_TIMESTAMP || ts < *MIN_TIMESTAMP {
+    if !in_range(&ts) {
         return Err(ExecutionError::function_error(
             "timestamp",
             "range error parsing timestamp",
@@ -387,15 +383,16 @@ fn timestamp_from_timestamp(this: &Timestamp) -> Timestamp {
 }
 
 fn timestamp_from_int(this: &CelInt) -> Result<Timestamp, ExecutionError> {
-    chrono::DateTime::from_timestamp(*this.inner(), 0)
-        .map(|ts| ts.fixed_offset())
-        .filter(|ts| *ts >= *MIN_TIMESTAMP && *ts <= *MAX_TIMESTAMP)
+    time::OffsetDateTime::from_unix_timestamp(*this.inner())
+        .ok()
+        .map(DateTime::from)
+        .filter(in_range)
         .map(Timestamp::from)
         .ok_or_else(|| ExecutionError::function_error("timestamp", "timestamp out of range"))
 }
 
 fn int_from_timestamp(this: &Timestamp) -> CelInt {
-    CelInt::from(this.inner().timestamp())
+    CelInt::from(this.inner().as_offset_datetime().unix_timestamp())
 }
 
 pub(crate) fn stdlib(env: &mut crate::Env) {
@@ -412,34 +409,34 @@ pub(crate) fn stdlib(env: &mut crate::Env) {
     crate::add_overload!(env, fn int_from_timestamp: (Timestamp) -> CelInt,
         name = "int", id = "timestamp_to_int64")
     .expect("Must be unique id");
-    crate::add_member_overload!(env, fn get_full_year: (Timestamp) -> CelInt,
+    crate::add_member_overload!(env, fn get_full_year: (Timestamp) -> Result<CelInt>,
         id = "timestamp_to_year")
     .expect("Must be unique id");
-    crate::add_member_overload!(env, fn get_month: (Timestamp) -> CelInt,
+    crate::add_member_overload!(env, fn get_month: (Timestamp) -> Result<CelInt>,
         id = "timestamp_to_month")
     .expect("Must be unique id");
-    crate::add_member_overload!(env, fn get_day_of_year: (Timestamp) -> CelInt,
+    crate::add_member_overload!(env, fn get_day_of_year: (Timestamp) -> Result<CelInt>,
         id = "timestamp_to_day_of_year")
     .expect("Must be unique id");
-    crate::add_member_overload!(env, fn get_day_of_month: (Timestamp) -> CelInt,
+    crate::add_member_overload!(env, fn get_day_of_month: (Timestamp) -> Result<CelInt>,
         id = "timestamp_to_day_of_month")
     .expect("Must be unique id");
-    crate::add_member_overload!(env, fn get_date: (Timestamp) -> CelInt,
+    crate::add_member_overload!(env, fn get_date: (Timestamp) -> Result<CelInt>,
         id = "timestamp_to_day_of_month_1_based")
     .expect("Must be unique id");
-    crate::add_member_overload!(env, fn get_day_of_week: (Timestamp) -> CelInt,
+    crate::add_member_overload!(env, fn get_day_of_week: (Timestamp) -> Result<CelInt>,
         id = "timestamp_to_day_of_week")
     .expect("Must be unique id");
-    crate::add_member_overload!(env, fn get_hours: (Timestamp) -> CelInt,
+    crate::add_member_overload!(env, fn get_hours: (Timestamp) -> Result<CelInt>,
         id = "timestamp_to_hours")
     .expect("Must be unique id");
-    crate::add_member_overload!(env, fn get_minutes: (Timestamp) -> CelInt,
+    crate::add_member_overload!(env, fn get_minutes: (Timestamp) -> Result<CelInt>,
         id = "timestamp_to_minutes")
     .expect("Must be unique id");
-    crate::add_member_overload!(env, fn get_seconds: (Timestamp) -> CelInt,
+    crate::add_member_overload!(env, fn get_seconds: (Timestamp) -> Result<CelInt>,
         id = "timestamp_to_seconds")
     .expect("Must be unique id");
-    crate::add_member_overload!(env, fn get_milliseconds: (Timestamp) -> CelInt,
+    crate::add_member_overload!(env, fn get_milliseconds: (Timestamp) -> Result<CelInt>,
         id = "timestamp_to_millis")
     .expect("Must be unique id");
     crate::add_member_overload!(env, fn get_full_year_tz: (Timestamp, CelString) -> Result<CelInt>,
@@ -482,28 +479,27 @@ mod tests {
     /// CEL's range checks never saw.
     fn eval_with(
         expr: &str,
-        t: chrono::DateTime<chrono::Utc>,
-        d: chrono::Duration,
+        t: time::OffsetDateTime,
+        d: time::Duration,
     ) -> Result<crate::Value, crate::ExecutionError> {
         let mut ctx = Context::default();
-        ctx.add_variable_from_value("t", crate::Value::Timestamp(t.fixed_offset()));
+        ctx.add_variable_from_value("t", crate::Value::Timestamp(t.into()));
         ctx.add_variable_from_value("d", crate::Value::Duration(d));
         Program::compile(expr).unwrap().execute(&ctx)
     }
 
     #[test]
-    fn test_arithmetic_past_chrono_range_overflows() {
+    fn test_arithmetic_past_backend_range_overflows() {
         use crate::ExecutionError::Overflow;
         use crate::Value::{Duration, Timestamp};
-        use chrono::{DateTime, TimeDelta};
-
+        use time::{Duration as TimeDelta, OffsetDateTime, PrimitiveDateTime};
         let second = TimeDelta::seconds(1);
         let (max, min) = (
-            DateTime::<chrono::Utc>::MAX_UTC,
-            DateTime::<chrono::Utc>::MIN_UTC,
+            PrimitiveDateTime::MAX.assume_utc(),
+            PrimitiveDateTime::MIN.assume_utc(),
         );
-        let y2k = DateTime::from_timestamp(946_684_800, 0).unwrap();
-        let ts = |t: DateTime<chrono::Utc>| Timestamp(t.fixed_offset());
+        let y2k = OffsetDateTime::from_unix_timestamp(946_684_800).unwrap();
+        let ts = |t: OffsetDateTime| Timestamp(t.into());
 
         assert_eq!(
             eval_with("t + d", max, second),
@@ -532,28 +528,19 @@ mod tests {
     }
 
     #[test]
-    fn test_day_of_year_past_chrono_range() {
-        let none = chrono::TimeDelta::zero();
-        // In -01:00, chrono's earliest instant falls on the last day of the
-        // year before its earliest year, a leap year.
-        assert_eq!(
-            eval_with(
-                "t.getDayOfYear('-01:00')",
-                chrono::DateTime::<chrono::Utc>::MIN_UTC,
-                none
-            ),
-            Ok(365.into())
-        );
-        // In +01:00, its latest instant falls on the first day of the year
-        // after its latest year.
-        assert_eq!(
-            eval_with(
-                "t.getDayOfYear('+01:00')",
-                chrono::DateTime::<chrono::Utc>::MAX_UTC,
-                none
-            ),
-            Ok(0.into())
-        );
+    fn test_timezone_past_backend_range_returns_error() {
+        assert!(eval_with(
+            "t.getDayOfYear('-01:00')",
+            time::PrimitiveDateTime::MIN.assume_utc(),
+            time::Duration::ZERO,
+        )
+        .is_err());
+        assert!(eval_with(
+            "t.getDayOfYear('+01:00')",
+            time::PrimitiveDateTime::MAX.assume_utc(),
+            time::Duration::ZERO,
+        )
+        .is_err());
     }
 
     #[test]
@@ -569,6 +556,73 @@ mod tests {
         assert!(eval("timestamp(-62135596801)").is_err());
         assert!(eval("timestamp(253402300800)").is_err());
         assert!(eval("timestamp(9223372036854775807)").is_err());
+    }
+
+    #[test]
+    fn timestamp_endpoints_keep_nanosecond_precision() {
+        assert_eq!(
+            eval("string(timestamp('9999-12-31T23:59:59.999999999Z'))"),
+            Ok("9999-12-31T23:59:59.999999999Z".into())
+        );
+        assert_eq!(
+            eval("timestamp('0001-01-01T00:00:00Z') + duration('315537897599s999999999ns') == timestamp('9999-12-31T23:59:59.999999999Z')"),
+            Ok(true.into())
+        );
+        assert!(eval("timestamp('9999-12-31T23:59:59.999999999Z') + duration('1ns')").is_err());
+        assert!(eval("timestamp('0001-01-01T00:00:00Z') - duration('1ns')").is_err());
+    }
+
+    #[test]
+    fn timestamp_accessors_cross_cel_year_boundaries_in_fixed_offsets() {
+        assert_eq!(
+            eval("timestamp('9999-12-31T23:59:59.999999999Z').getFullYear('+01:00')"),
+            Ok(10000.into())
+        );
+        assert_eq!(
+            eval("timestamp('0001-01-01T00:00:00Z').getFullYear('-01:00')"),
+            Ok(0.into())
+        );
+    }
+
+    #[test]
+    fn timestamp_named_zone_observes_dst_and_rejects_unknown_zone() {
+        assert_eq!(
+            eval("timestamp('2024-03-10T06:59:59Z').getHours('America/New_York')"),
+            Ok(1.into())
+        );
+        assert_eq!(
+            eval("timestamp('2024-03-10T07:00:00Z').getHours('America/New_York')"),
+            Ok(3.into())
+        );
+        assert!(eval("timestamp(0).getHours('Mars/Base')").is_err());
+    }
+
+    #[test]
+    fn timestamp_named_zone_uses_last_known_future_offset() {
+        assert_eq!(
+            eval("timestamp('9999-01-15T12:00:00Z').getHours('America/New_York')"),
+            Ok(7.into())
+        );
+        assert_eq!(
+            eval("timestamp('9999-07-15T12:00:00Z').getHours('America/New_York')"),
+            Ok(7.into())
+        );
+    }
+
+    #[test]
+    fn leap_second_preserves_fraction_and_arithmetic() {
+        assert_eq!(
+            eval("string(timestamp('1998-12-31T23:59:60.25-05:00'))"),
+            Ok("1999-01-01T04:59:60.25Z".into())
+        );
+        assert_eq!(
+            eval("timestamp('1998-12-31T23:59:60.25Z') + duration('0.75s') == timestamp('1999-01-01T00:00:00Z')"),
+            Ok(true.into())
+        );
+        assert_eq!(
+            eval("timestamp('1998-12-31T23:59:60.25Z') - timestamp('1998-12-31T23:59:59.5Z') == duration('0.75s')"),
+            Ok(true.into())
+        );
     }
 
     #[test]

@@ -500,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     fn sort_durations_and_timestamps() {
         assert_true(
             "[duration('1m'), duration('2s'), duration('3h')].sort() \

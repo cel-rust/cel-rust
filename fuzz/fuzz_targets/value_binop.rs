@@ -2,7 +2,6 @@
 
 use cel::objects::{Key, Map};
 use cel::Value;
-use chrono::TimeZone;
 use libfuzzer_sys::fuzz_target;
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -71,13 +70,15 @@ fn arbitrary_value(
             5u64 => Value::String(arbitrary::Arbitrary::arbitrary(u)?),
             6u64 => Value::Bytes(arbitrary::Arbitrary::arbitrary(u)?),
             7u64 => Value::Bool(arbitrary::Arbitrary::arbitrary(u)?),
-            8u64 => Value::Duration(chrono::Duration::nanoseconds(
+            8u64 => Value::Duration(time::Duration::nanoseconds(
                 arbitrary::Arbitrary::arbitrary(u)?,
             )),
             9u64 => Value::Timestamp(
-                chrono::Utc
-                    .timestamp_nanos(arbitrary::Arbitrary::arbitrary(u)?)
-                    .into(),
+                time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(
+                    <i64 as arbitrary::Arbitrary>::arbitrary(u)?,
+                ))
+                .map_err(|_| arbitrary::Error::IncorrectFormat)?
+                .into(),
             ),
             10u64 => Value::Null,
             _ => unreachable!(),

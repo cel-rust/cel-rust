@@ -1,5 +1,5 @@
 use crate::common::types::{CelBool, CelBytes, CelDouble, CelInt, CelNull, CelString, CelUInt};
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 use crate::common::types::{CelDuration, CelTimestamp};
 use crate::common::value::{CowVal, FromVal as DowncastFrom, Val};
 use crate::macros::{impl_conversions, impl_handler};
@@ -18,11 +18,18 @@ impl_conversions!(
     bool => Value::Bool as CelBool,
 );
 
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 impl_conversions!(
-    chrono::Duration => Value::Duration as CelDuration,
-    chrono::DateTime<chrono::FixedOffset> => Value::Timestamp as CelTimestamp,
+    time::Duration => Value::Duration as CelDuration,
+    crate::datetime::Timestamp => Value::Timestamp as CelTimestamp,
 );
+
+#[cfg(feature = "datetime")]
+impl From<time::OffsetDateTime> for Value {
+    fn from(value: time::OffsetDateTime) -> Self {
+        Value::Timestamp(value.into())
+    }
+}
 
 impl From<i32> for Value {
     fn from(value: i32) -> Self {
@@ -112,23 +119,17 @@ impl FromVal for Arc<Vec<u8>> {
     }
 }
 
-#[cfg(feature = "chrono")]
-impl FromVal for chrono::Duration {
+#[cfg(feature = "datetime")]
+impl FromVal for time::Duration {
     fn from_val(value: &dyn Val) -> Result<Self, ExecutionError> {
-        Ok(*downcast_or_unexpected::<CelDuration>(value, "chrono::Duration")?.inner())
+        Ok(*downcast_or_unexpected::<CelDuration>(value, "time::Duration")?.inner())
     }
 }
 
-#[cfg(feature = "chrono")]
-impl FromVal for chrono::DateTime<chrono::FixedOffset> {
+#[cfg(feature = "datetime")]
+impl FromVal for crate::datetime::Timestamp {
     fn from_val(value: &dyn Val) -> Result<Self, ExecutionError> {
-        Ok(
-            *downcast_or_unexpected::<CelTimestamp>(
-                value,
-                "chrono::DateTime<chrono::FixedOffset>",
-            )?
-            .inner(),
-        )
+        Ok(*downcast_or_unexpected::<CelTimestamp>(value, "cel::datetime::Timestamp")?.inner())
     }
 }
 

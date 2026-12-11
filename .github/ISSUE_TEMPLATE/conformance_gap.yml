@@ -91,10 +91,10 @@ body:
     id: features
     attributes:
       label: Cargo features enabled
-      description: Default is `regex` + `chrono`. Feature-gated behavior (especially `parser_pratt`) can differ from the default ANTLR-based parser.
+      description: Default is `regex` + `datetime`. Feature-gated behavior (especially `parser_pratt`) can differ from the default ANTLR-based parser.
       options:
         - label: regex
-        - label: chrono
+        - label: datetime
         - label: json
         - label: bytes
         - label: parser_pratt (experimental hand-written parser)

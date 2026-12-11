@@ -106,7 +106,7 @@ impl Env {
     /// `has`, `all`, `exists`, `exists_one`, `map` and `filter` are left as
     /// the calls they are written as.
     ///
-    /// The `duration` and `timestamp` types and functions need the `chrono`
+    /// The `duration` and `timestamp` types and functions need the `datetime`
     /// feature; the `optional` ones are only registered while this
     /// environment supports optional values, as it does by default: see
     /// [`Env::with_optional_support`].
@@ -146,7 +146,7 @@ impl Env {
             types::type_val::stdlib(&mut self);
             types::uint::stdlib(&mut self);
 
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             {
                 types::duration::stdlib(&mut self);
                 types::timestamp::stdlib(&mut self);
@@ -996,9 +996,9 @@ mod tests {
             "string",
             "type",
             "uint",
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             "google.protobuf.Duration",
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             "google.protobuf.Timestamp",
         ];
         let stdlib = Env::stdlib();

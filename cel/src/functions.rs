@@ -144,6 +144,34 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "datetime")]
+    fn assert_time_error(input: &(&str, &str, &str)) {
+        let error = test_script(input.1, None).expect_err(input.0);
+        if input.2.starts_with("Overflow from binary operator") {
+            match error {
+                crate::ExecutionError::Overflow(op, _, _) => assert!(
+                    input
+                        .2
+                        .starts_with(&format!("Overflow from binary operator '{op}'")),
+                    "{}: {op}",
+                    input.0
+                ),
+                other => panic!("{}: {other}", input.0),
+            }
+        } else if input.0 == "timestamp out of range" {
+            assert!(
+                matches!(
+                    error,
+                    crate::ExecutionError::FunctionError { ref function, .. } if function == "timestamp"
+                ),
+                "{}: {error}",
+                input.0
+            );
+        } else {
+            assert_eq!(error.to_string(), input.2, "{}", input.0);
+        }
+    }
+
     #[test]
     fn test_size() {
         [
@@ -319,7 +347,7 @@ mod tests {
         .for_each(assert_script);
     }
 
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     #[test]
     fn test_timestamp() {
         [(
@@ -542,10 +570,10 @@ mod tests {
             ),
         ]
         .iter()
-        .for_each(assert_error)
+        .for_each(assert_time_error)
     }
 
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     #[test]
     fn test_duration() {
         [
@@ -668,15 +696,14 @@ mod tests {
             ),
         ]
         .iter()
-        .for_each(assert_error);
+        .for_each(assert_time_error);
     }
 
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     #[test]
     fn test_timestamp_variable() {
         let mut context = Context::default();
-        let ts: chrono::DateTime<chrono::FixedOffset> =
-            chrono::DateTime::parse_from_rfc3339("2023-05-29T00:00:00Z").unwrap();
+        let ts: crate::datetime::Timestamp = "2023-05-29T00:00:00Z".parse().unwrap();
         context
             .add_variable("ts", crate::Value::Timestamp(ts))
             .unwrap();
@@ -686,9 +713,9 @@ mod tests {
         assert_eq!(result, true.into());
     }
 
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     #[test]
-    fn test_chrono_string() {
+    fn test_datetime_string() {
         [
             ("duration", "string(duration('1h30m')) == '5400s'"),
             (

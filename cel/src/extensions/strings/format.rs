@@ -8,7 +8,7 @@ use crate::common::traits::{Indexer, Iterable};
 use crate::common::types::{
     CelBool, CelBytes, CelDouble, CelInt, CelString, CelType, CelUInt, Kind,
 };
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 use crate::common::types::{CelDuration, CelTimestamp};
 use crate::common::value::{CowVal, Val};
 use crate::ExecutionError;
@@ -185,9 +185,9 @@ enum Arg<'b, 'v> {
     Double(f64),
     String(&'b str),
     Bytes(&'b [u8]),
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     Duration(&'b CelDuration),
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     Timestamp(&'b CelTimestamp),
     Null,
     Type(&'b str),
@@ -211,9 +211,9 @@ impl<'b, 'v> Arg<'b, 'v> {
                 .map(|d| Self::Double(*d.inner())),
             Kind::String => val.downcast_ref::<CelString>().map(|s| Self::String(s)),
             Kind::Bytes => val.downcast_ref::<CelBytes>().map(|b| Self::Bytes(b)),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Kind::Duration => val.downcast_ref::<CelDuration>().map(Self::Duration),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Kind::Timestamp => val.downcast_ref::<CelTimestamp>().map(Self::Timestamp),
             Kind::NullType => Some(Self::Null),
             Kind::Type => val.downcast_ref::<CelType>().map(|t| Self::Type(t.name())),
@@ -238,10 +238,10 @@ fn string(val: &dyn Val) -> Result<String, String> {
         Arg::Double(d) => double(d),
         Arg::String(s) => s.to_owned(),
         Arg::Bytes(b) => lossy_utf8(b),
-        #[cfg(feature = "chrono")]
+        #[cfg(feature = "datetime")]
         Arg::Duration(d) => format!("{}s", double(seconds(d))),
-        #[cfg(feature = "chrono")]
-        Arg::Timestamp(t) => t.to_rfc3339_nano(),
+        #[cfg(feature = "datetime")]
+        Arg::Timestamp(t) => t.to_rfc3339_nano().map_err(|e| e.to_string())?,
         Arg::Null => "null".to_owned(),
         Arg::Type(name) => name.to_owned(),
         Arg::List(list) => {
@@ -360,9 +360,9 @@ fn lossy_utf8(bytes: &[u8]) -> String {
 }
 
 /// `d` in seconds, as Go's `Duration.Seconds()` computes them.
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 fn seconds(d: &CelDuration) -> f64 {
-    d.num_seconds() as f64 + f64::from(d.subsec_nanos()) / 1e9
+    d.whole_seconds() as f64 + f64::from(d.subsec_nanoseconds()) / 1e9
 }
 
 #[cfg(test)]

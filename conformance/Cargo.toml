@@ -22,7 +22,7 @@ prost-reflect = { version = "0.16.3", features = ["text-format"] }
 protox = "0.9.1"
 reqwest = { version = "0.13.3", default-features = false, features = ["blocking", "rustls"] }
 thiserror = "1.0"
-chrono = "0.4.44"
+time = { workspace = true, features = ["std", "formatting", "parsing", "large-dates"] }
 walkdir = "2.5"
 zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
 
