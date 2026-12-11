@@ -54,7 +54,7 @@ mod concatenation {
         run_test(&dedent!(
             r#"
                 expr: "[] + []"
-                value: { list_value { } }
+                value: { list_value {} }
             "#
         ));
     }

@@ -216,7 +216,7 @@ mod int64_math {
                 expr: "-(42u)"
                 disable_check: true
                 eval_error: {
-                  errors: { message:"no_such_overload" }
+                  errors: { message: "no_such_overload" }
                 }
             "#
         ));
@@ -230,7 +230,7 @@ mod int64_math {
                 expr: "-false"
                 disable_check: true
                 eval_error: {
-                  errors: { message:"no_such_overload" }
+                  errors: { message: "no_such_overload" }
                 }
             "#
         ));
@@ -243,7 +243,7 @@ mod int64_math {
             r#"
                 expr: "34 % 0"
                 eval_error: {
-                  errors: { message:"modulus by zero" }
+                  errors: { message: "modulus by zero" }
                 }
             "#
         ));
@@ -278,7 +278,7 @@ mod int64_math {
             r#"
                 expr: "15 / 0"
                 eval_error: {
-                  errors: { message:"divide by zero" }
+                  errors: { message: "divide by zero" }
                 }
             "#
         ));
@@ -301,7 +301,7 @@ mod int64_math {
         run_test(&dedent!(
             r#"
                 expr: "0 + 17"
-                value: { int64_value: 17}
+                value: { int64_value: 17 }
             "#
         ));
     }
@@ -632,7 +632,7 @@ mod uint64_math {
                 expr: "-(5u)"
                 disable_check: true
                 eval_error: {
-                  errors: {  message:"no such overload" }
+                  errors: { message: "no such overload" }
                 }
             "#
         ));
@@ -645,7 +645,7 @@ mod uint64_math {
             r#"
                 expr: "34u % 0u"
                 eval_error: {
-                  errors: { message:"modulus by zero" }
+                  errors: { message: "modulus by zero" }
                 }
             "#
         ));
@@ -658,7 +658,7 @@ mod uint64_math {
             r#"
                 expr: "15u / 0u"
                 eval_error: {
-                  errors: { message:"divide by zero" }
+                  errors: { message: "divide by zero" }
                 }
             "#
         ));
@@ -681,7 +681,7 @@ mod uint64_math {
         run_test(&dedent!(
             r#"
                 expr: "0u + 17u"
-                value: { uint64_value: 17}
+                value: { uint64_value: 17 }
             "#
         ));
     }

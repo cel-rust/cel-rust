@@ -699,7 +699,7 @@ mod optionals {
             r#"
                 expr: "['foo'][?0].value()"
                 value: {
-                    string_value: "foo"
+                  string_value: "foo"
                 }
             "#
         ));
@@ -712,7 +712,7 @@ mod optionals {
             r#"
                 expr: "optional.of(['foo'])[?0].value()"
                 value: {
-                    string_value: "foo"
+                  string_value: "foo"
                 }
             "#
         ));

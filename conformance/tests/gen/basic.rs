@@ -81,7 +81,7 @@ mod self_eval_zeroish {
     fn self_eval_string_empty_quotes() {
         run_test(&dedent!(
             r#"
-                expr: '""'
+                expr: "\"\""
                 value: { string_value: "" }
             "#
         ));
@@ -92,7 +92,7 @@ mod self_eval_zeroish {
     fn self_eval_string_raw_prefix() {
         run_test(&dedent!(
             r#"
-                expr: 'r""'
+                expr: "r\"\""
                 value: { string_value: "" }
             "#
         ));
@@ -103,7 +103,7 @@ mod self_eval_zeroish {
     fn self_eval_bytes_empty() {
         run_test(&dedent!(
             r#"
-                expr: 'b""'
+                expr: "b\"\""
                 value: { bytes_value: "" }
             "#
         ));
@@ -136,7 +136,7 @@ mod self_eval_zeroish {
     fn self_eval_empty_list() {
         run_test(&dedent!(
             r#"
-                expr: '[]'
+                expr: "[]"
                 value: { list_value: {} }
             "#
         ));
@@ -147,7 +147,7 @@ mod self_eval_zeroish {
     fn self_eval_empty_map() {
         run_test(&dedent!(
             r#"
-                expr: '{}'
+                expr: "{}"
                 value: { map_value: {} }
             "#
         ));
@@ -158,7 +158,7 @@ mod self_eval_zeroish {
     fn self_eval_string_raw_prefix_triple_double() {
         run_test(&dedent!(
             r#"
-                expr: 'r""""""'
+                expr: "r\"\"\"\"\"\""
                 value: { string_value: "" }
             "#
         ));
@@ -242,7 +242,7 @@ mod self_eval_nonzeroish {
     fn self_eval_string_excl() {
         run_test(&dedent!(
             r#"
-                expr: '"!"'
+                expr: "\"!\""
                 value: { string_value: "!" }
             "#
         ));
@@ -301,7 +301,7 @@ mod self_eval_nonzeroish {
     fn self_eval_map_singleitem() {
         run_test(&dedent!(
             r#"
-                expr: '{"k":"v"}'
+                expr: "{\"k\":\"v\"}"
                 value: {
                   map_value {
                     entries {
@@ -374,7 +374,7 @@ mod self_eval_nonzeroish {
     fn self_eval_unicode_escape_four() {
         run_test(&dedent!(
             r#"
-                expr: '"\\u270c"'
+                expr: "\"\\u270c\""
                 value: { string_value: "\xe2\x9c\x8c" }
             "#
         ));
@@ -385,7 +385,7 @@ mod self_eval_nonzeroish {
     fn self_eval_unicode_escape_eight() {
         run_test(&dedent!(
             r#"
-                expr: '"\\U0001f431"'
+                expr: "\"\\U0001f431\""
                 value: { string_value: "\xf0\x9f\x90\xb1" }
             "#
         ));
@@ -396,7 +396,7 @@ mod self_eval_nonzeroish {
     fn self_eval_ascii_escape_seq() {
         run_test(&dedent!(
             r#"
-                expr: '"\\a\\b\\f\\n\\r\\t\\v\\"\\\'\\\\"'
+                expr: "\"\\a\\b\\f\\n\\r\\t\\v\\\"\\\'\\\\\""
                 value: { string_value: "\a\b\f\n\r\t\v\"'\\" }
             "#
         ));
@@ -416,7 +416,7 @@ mod variables {
             r#"
                 expr: "x"
                 type_env: {
-                  name: "x",
+                  name: "x"
                   ident: { type: { primitive: INT64 } }
                 }
                 bindings: {

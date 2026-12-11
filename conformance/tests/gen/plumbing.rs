@@ -49,7 +49,7 @@ mod eval_results {
         run_test(&dedent!(
             r#"
                 description: "Check that map literals results are order independent."
-                expr: '{"k1":"v1","k":"v"}'
+                expr: "{\"k1\":\"v1\",\"k\":\"v\"}"
                 value: {
                   map_value {
                     entries {

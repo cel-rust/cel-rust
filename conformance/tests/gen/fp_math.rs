@@ -150,7 +150,7 @@ mod fp_math {
                 expr: "47.5 % 5.5"
                 disable_check: true
                 eval_error: {
-                  errors: { message:"found no matching overload for '_%_' applied to '(double, double)'" }
+                  errors: { message: "found no matching overload for '_%_' applied to '(double, double)'" }
                 }
             "#
         ));
@@ -217,7 +217,7 @@ mod fp_math {
         run_test(&dedent!(
             r#"
                 expr: "0.0 + 1.75"
-                value: { double_value: 1.75}
+                value: { double_value: 1.75 }
             "#
         ));
     }
@@ -318,7 +318,7 @@ mod fp_math {
             r#"
                 description: "DBL_MAX(2^1023) times two"
                 expr: "2.0 * 8.988466e+307 "
-                value: {double_value: inf}
+                value: { double_value: inf }
             "#
         ));
     }
@@ -330,7 +330,7 @@ mod fp_math {
             r#"
                 description: "-DBL_MAX(-2^1023) times two"
                 expr: "2.0 * -8.988466e+307 "
-                value: {double_value: -inf}
+                value: { double_value: -inf }
             "#
         ));
     }
@@ -343,7 +343,7 @@ mod fp_math {
                 description: "DBL_MIN(2^-1074) divided by two"
                 expr: "1e-324  / 2.0"
                 ## Expect it to be the closest number to the exact result.
-                value: {double_value: 0}
+                value: { double_value: 0 }
             "#
         ));
     }
