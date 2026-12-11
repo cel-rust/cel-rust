@@ -122,7 +122,7 @@ database. Unlike the previous Chrono backend, recurring IANA rules are extrapola
 the last recorded transition where available. Database versions, offsets and accepted names
 can also differ from Chrono's. For example, `America/New_York` observes summer daylight
 saving in year 9999 instead of keeping Chrono's final winter offset, and `Factory` is accepted.
-`time` is pinned for Rust 1.86 compatibility; newer releases require a newer compiler.
+The workspace's minimum supported Rust version is 1.89.0.
 
 ## Goals
 

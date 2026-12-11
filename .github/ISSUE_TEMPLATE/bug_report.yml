@@ -85,8 +85,8 @@ body:
     id: rust-version
     attributes:
       label: Rust version
-      description: Output of `rustc --version`. MSRV is 1.86.0.
-      placeholder: "rustc 1.86.0 (...)"
+      description: Output of `rustc --version`. MSRV is 1.89.0.
+      placeholder: "rustc 1.89.0 (...)"
     validations:
       required: true
 
