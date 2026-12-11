@@ -1152,9 +1152,23 @@ impl PrattParser {
         self
     }
 
+    pub(crate) fn with_macros(mut self, macros: Arc<Macros>) -> Self {
+        self.macros = macros;
+        self
+    }
+
     pub fn parse(self, source: &str) -> Result<IdedExpr, ParseErrors> {
+        self.parse_with_source_info(source).map(|(expr, _)| expr)
+    }
+
+    /// [`PrattParser::parse`], with the source info.
+    pub fn parse_with_source_info(
+        self,
+        source: &str,
+    ) -> Result<(IdedExpr, SourceInfo), ParseErrors> {
         let mut worker = PrattParserWorker::new(self, source);
-        worker.parse()
+        let expr = worker.parse()?;
+        Ok((expr, mem::take(&mut worker.helper.source_info)))
     }
 }
 
@@ -1349,7 +1363,7 @@ impl<'a> PrattParserWorker<'a> {
         let id = self.helper.next_id;
         self.helper
             .source_info
-            .add_offset(id, tok.start as u32, tok.end as u32);
+            .add_offset(id, tok.start as u32, tok.end.saturating_sub(1) as u32);
         self.helper.next_id += 1;
         id
     }
@@ -1363,7 +1377,7 @@ impl<'a> PrattParserWorker<'a> {
     fn set_token_location(&mut self, id: u64, tok: &Token) {
         self.helper
             .source_info
-            .add_offset(id, tok.start as u32, tok.end as u32);
+            .add_offset(id, tok.start as u32, tok.end.saturating_sub(1) as u32);
     }
 
     fn delete_id(&mut self, id: u64) {
@@ -2721,6 +2735,19 @@ mod tests {
             .max_recursion_depth(48)
             .parse(expression)
             .is_err());
+    }
+
+    #[test]
+    fn parse_with_source_info_matches_antlr_on_plain_operators() {
+        let text = "a.b(c, [1]) + d[0] == {'k': 2.0} && [1].exists(x, x > 0)";
+        let (pratt, pratt_info) = PrattParser::new().parse_with_source_info(text).unwrap();
+        let (antlr, antlr_info) = crate::parser::Parser::new()
+            .parse_with_source_info(text)
+            .unwrap();
+        assert_eq!(pratt, antlr);
+        for id in 0..64 {
+            assert_eq!(pratt_info.offset_for(id), antlr_info.offset_for(id), "{id}");
+        }
     }
 
     #[test]
