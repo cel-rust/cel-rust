@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.dependencies]
 time = { version = "=0.3.45", default-features = false }
-time-tz = { version = "=3.0.0-rc.6.0.1", default-features = false }
+tzdb = { version = "0.7.3", default-features = false }
 
 [profile.dev]
 opt-level = 1

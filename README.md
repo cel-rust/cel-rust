@@ -117,10 +117,12 @@ and the `cel::Timestamp` and `cel::Duration` serialization wrappers use the new 
 
 The timestamp wrapper retains leap seconds; its `as_offset_datetime()` represents one as the
 preceding second with the same fractional part. Formatting an offset containing seconds uses UTC,
-because RFC 3339 cannot represent such an offset. Named time zones use the bundled `time-tz`
-database; beyond its final transition, the last known offset remains in effect.
-`time` and the `time-tz` prerelease are pinned for Rust 1.86 compatibility; newer releases
-require a newer compiler.
+because RFC 3339 cannot represent such an offset. Named time zones use the bundled `tzdb`
+database. Unlike the previous Chrono backend, recurring IANA rules are extrapolated beyond
+the last recorded transition where available. Database versions, offsets and accepted names
+can also differ from Chrono's. For example, `America/New_York` observes summer daylight
+saving in year 9999 instead of keeping Chrono's final winter offset, and `Factory` is accepted.
+`time` is pinned for Rust 1.86 compatibility; newer releases require a newer compiler.
 
 ## Goals
 

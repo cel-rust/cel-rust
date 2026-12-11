@@ -8,7 +8,7 @@
 //! ## Optional Features
 //!
 //! - `datetime` (default): Enables `duration` and `timestamp` types, including
-//!   IANA time zone arguments, using `time` and `time-tz`.
+//!   IANA time zone arguments, using `time` and `tzdb`.
 //! - `regex`: Enables support for regular expressions.
 //! - `json`: Enables conversion between CEL values and JSON.
 //! - `ext_encoders` (default): Enables the [`extensions::encoders`] extension library, `base64.encode`

@@ -6,7 +6,6 @@ use crate::{ExecutionError, Value};
 use std::any::Any;
 use std::cmp::Ordering;
 use time::UtcOffset;
-use time_tz::ToTimezone;
 
 /// A CEL `google.protobuf.Timestamp`, of type
 /// [`TIMESTAMP_TYPE`](super::TIMESTAMP_TYPE).
@@ -284,14 +283,17 @@ fn in_time_zone(this: &Timestamp, tz: &CelString<'_>) -> Result<Timestamp, Execu
     let dt = *this.inner();
     let Some((hours, minutes)) = tz.split_once(':') else {
         let tz = if tz.is_empty() { "UTC" } else { tz };
-        let zone = time_tz::timezones::get_by_name(tz)
-            .ok_or_else(|| err(&format!("unknown time zone {tz}")))?;
-        let local = dt
-            .as_offset_datetime()
-            .checked_to_timezone(zone)
-            .ok_or_else(|| err(&"timestamp out of range"))?;
+        if !tzdb::TZ_NAMES.contains(&tz) {
+            return Err(err(&format!("unknown time zone {tz}")));
+        }
+        let zone = tzdb::tz_by_name(tz).ok_or_else(|| err(&format!("unknown time zone {tz}")))?;
+        let offset = zone
+            .find_local_time_type(dt.as_offset_datetime().unix_timestamp())
+            .map_err(|e| err(&e))?
+            .ut_offset();
+        let offset = UtcOffset::from_whole_seconds(offset).map_err(|e| err(&e))?;
         return dt
-            .checked_to_offset(local.offset())
+            .checked_to_offset(offset)
             .map(Timestamp::from)
             .ok_or_else(|| err(&"timestamp out of range"));
     };
@@ -541,6 +543,18 @@ mod tests {
             time::Duration::ZERO,
         )
         .is_err());
+        assert!(eval_with(
+            "t.getDayOfYear('America/New_York')",
+            time::PrimitiveDateTime::MIN.assume_utc(),
+            time::Duration::ZERO,
+        )
+        .is_err());
+        assert!(eval_with(
+            "t.getDayOfYear('Asia/Tokyo')",
+            time::PrimitiveDateTime::MAX.assume_utc(),
+            time::Duration::ZERO,
+        )
+        .is_err());
     }
 
     #[test]
@@ -595,18 +609,50 @@ mod tests {
             Ok(3.into())
         );
         assert!(eval("timestamp(0).getHours('Mars/Base')").is_err());
+        assert!(eval("timestamp(0).getHours('america/new_york')").is_err());
     }
 
     #[test]
-    fn timestamp_named_zone_uses_last_known_future_offset() {
+    fn timestamp_named_zones_include_recent_iana_names() {
+        assert_eq!(
+            eval("timestamp('2026-01-15T12:00:00Z').getHours('America/Ciudad_Juarez')"),
+            Ok(5.into())
+        );
+        assert_eq!(
+            eval("timestamp('2026-01-15T12:00:00Z').getHours('America/Coyhaique')"),
+            Ok(9.into())
+        );
+        assert!(eval("timestamp(0).getHours('Factory')").is_ok());
+    }
+
+    #[test]
+    fn timestamp_named_zone_extrapolates_future_dst() {
         assert_eq!(
             eval("timestamp('9999-01-15T12:00:00Z').getHours('America/New_York')"),
             Ok(7.into())
         );
         assert_eq!(
             eval("timestamp('9999-07-15T12:00:00Z').getHours('America/New_York')"),
-            Ok(7.into())
+            Ok(8.into())
         );
+    }
+
+    #[test]
+    fn bundled_time_zones_support_cel_timestamp_endpoints() {
+        use super::{in_time_zone, Timestamp};
+        use crate::common::types::CelString;
+
+        for &name in tzdb::TZ_NAMES {
+            for seconds in [-62_135_596_800, 253_402_300_799] {
+                let timestamp = Timestamp::from(crate::datetime::Timestamp::from(
+                    time::OffsetDateTime::from_unix_timestamp(seconds).unwrap(),
+                ));
+                assert!(
+                    in_time_zone(&timestamp, &CelString::from(name)).is_ok(),
+                    "{name} at {seconds}"
+                );
+            }
+        }
     }
 
     #[test]
