@@ -2,6 +2,13 @@
 members = ["cel", "example", "fuzz", "conformance"]
 resolver = "2"
 
+[workspace.package]
+rust-version = "1.89.0"
+
+[workspace.dependencies]
+time = { version = "0.3.45", default-features = false }
+tzdb = { version = "0.7.3", default-features = false }
+
 [profile.dev]
 opt-level = 1
 

@@ -7,8 +7,6 @@ use crate::common::types::*;
 use crate::common::value::{BuiltinRef, CowVal, FromVal, StaticVal, Val};
 use crate::context::Context;
 use crate::{ExecutionError, Expression, FunctionContext};
-#[cfg(feature = "chrono")]
-use chrono::TimeZone;
 use std::any::Any;
 use std::borrow::Borrow;
 use std::cell::OnceCell;
@@ -19,36 +17,6 @@ use std::fmt::{Debug, Display, Formatter};
 use std::ops;
 use std::ops::Deref;
 use std::sync::Arc;
-#[cfg(feature = "chrono")]
-use std::sync::LazyLock;
-
-/// Timestamp values are limited to the range of values which can be serialized as a string:
-/// `["0001-01-01T00:00:00Z", "9999-12-31T23:59:59.999999999Z"]`. Since the max is a smaller
-/// and the min is a larger timestamp than what is possible to represent with
-/// [`chrono::DateTime`], we need to perform our own spec-compliant overflow checks.
-///
-/// <https://github.com/google/cel-spec/blob/master/doc/langdef.md#overflow>
-#[cfg(feature = "chrono")]
-static MAX_TIMESTAMP: LazyLock<chrono::DateTime<chrono::FixedOffset>> = LazyLock::new(|| {
-    let naive = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
-        .unwrap()
-        .and_hms_nano_opt(23, 59, 59, 999_999_999)
-        .unwrap();
-    chrono::FixedOffset::east_opt(0)
-        .unwrap()
-        .from_utc_datetime(&naive)
-});
-
-#[cfg(feature = "chrono")]
-static MIN_TIMESTAMP: LazyLock<chrono::DateTime<chrono::FixedOffset>> = LazyLock::new(|| {
-    let naive = chrono::NaiveDate::from_ymd_opt(1, 1, 1)
-        .unwrap()
-        .and_hms_opt(0, 0, 0)
-        .unwrap();
-    chrono::FixedOffset::east_opt(0)
-        .unwrap()
-        .from_utc_datetime(&naive)
-});
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct Map {
@@ -570,10 +538,10 @@ pub enum Value {
     String(Arc<String>),
     Bytes(Arc<Vec<u8>>),
     Bool(bool),
-    #[cfg(feature = "chrono")]
-    Duration(chrono::Duration),
-    #[cfg(feature = "chrono")]
-    Timestamp(chrono::DateTime<chrono::FixedOffset>),
+    #[cfg(feature = "datetime")]
+    Duration(time::Duration),
+    #[cfg(feature = "datetime")]
+    Timestamp(crate::datetime::Timestamp),
     Opaque(Arc<dyn Opaque>),
     Struct(Arc<CelStruct<'static>>),
     Null,
@@ -591,9 +559,9 @@ impl Debug for Value {
             Value::String(s) => write!(f, "String({:?})", s),
             Value::Bytes(b) => write!(f, "Bytes({:?})", b),
             Value::Bool(b) => write!(f, "Bool({:?})", b),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Value::Duration(d) => write!(f, "Duration({:?})", d),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Value::Timestamp(t) => write!(f, "Timestamp({:?})", t),
             Value::Opaque(o) => write!(f, "Opaque<{}>({:?})", o.runtime_type_name(), o.as_debug()),
             Value::Null => write!(f, "Null"),
@@ -654,9 +622,9 @@ impl Value {
             Value::Bytes(_) => ValueType::Bytes,
             Value::Bool(_) => ValueType::Bool,
             Value::Opaque(_) => ValueType::Opaque,
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Value::Duration(_) => ValueType::Duration,
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Value::Timestamp(_) => ValueType::Timestamp,
             Value::Null => ValueType::Null,
             Value::Struct(_) => ValueType::Struct,
@@ -673,7 +641,7 @@ impl Value {
             Value::String(v) => v.is_empty(),
             Value::Bytes(v) => v.is_empty(),
             Value::Bool(false) => true,
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Value::Duration(v) => v.is_zero(),
             Value::Null => true,
             _ => false,
@@ -707,9 +675,9 @@ impl PartialEq for Value {
             (Value::Bytes(a), Value::Bytes(b)) => a == b,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Null, Value::Null) => true,
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             (Value::Duration(a), Value::Duration(b)) => a == b,
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
             // Allow different numeric types to be compared without explicit casting.
             (Value::Int(a), Value::UInt(b)) => a
@@ -745,9 +713,9 @@ impl PartialOrd for Value {
             (Value::Bytes(a), Value::Bytes(b)) => Some(a.cmp(b)),
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             (Value::Null, Value::Null) => Some(Ordering::Equal),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             (Value::Duration(a), Value::Duration(b)) => Some(a.cmp(b)),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
             // Allow different numeric types to be compared without explicit casting.
             (Value::Int(a), Value::UInt(b)) => Some(
@@ -908,9 +876,9 @@ impl<'b, 'v> TryFrom<&'b (dyn Val + 'v)> for Value {
             Kind::Bytes => Ok(Value::Bytes(Arc::new(
                 built_in::<CelBytes>(v)?.inner().to_vec(),
             ))),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Kind::Duration => Ok(Value::Duration(*built_in::<CelDuration>(v)?.inner())),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Kind::Timestamp => Ok(Value::Timestamp(*built_in::<CelTimestamp>(v)?.inner())),
             Kind::List => {
                 let list = built_in::<CelList>(v)?.inner();
@@ -967,9 +935,9 @@ impl TryFrom<Value> for Box<dyn Val> {
             Value::String(s) => Ok(Box::new(CelString::from(Arc::unwrap_or_clone(s)))),
             Value::Null => Ok(Box::new(CelNull)),
             Value::Bytes(b) => Ok(Box::new(CelBytes::from(b.as_slice().to_vec()))),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Value::Duration(d) => Ok(Box::new(CelDuration::from(d))),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Value::Timestamp(ts) => Ok(Box::new(CelTimestamp::from(ts))),
             Value::List(l) => {
                 let result: Result<Vec<Box<dyn Val>>, ExecutionError> =
@@ -2488,18 +2456,23 @@ impl ops::Add<Value> for Value {
                 Arc::make_mut(&mut l).push_str(&r);
                 Ok(Value::String(l))
             }
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             (Value::Duration(l), Value::Duration(r)) => l
-                .checked_add(&r)
+                .checked_add(r)
+                .filter(|result| !crate::common::types::duration::out_of_range(result))
                 .ok_or_else(|| ExecutionError::Overflow("add", l.into(), r.into()))
                 .map(Value::Duration),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             (Value::Timestamp(l), Value::Duration(r)) => checked_op(TsOp::Add, &l, &r),
-            #[cfg(feature = "chrono")]
-            (Value::Duration(l), Value::Timestamp(r)) => r
-                .checked_add_signed(l)
-                .ok_or_else(|| ExecutionError::Overflow("add", l.into(), r.into()))
-                .map(Value::Timestamp),
+            #[cfg(feature = "datetime")]
+            (Value::Duration(l), Value::Timestamp(r)) => {
+                checked_op(TsOp::Add, &r, &l).map_err(|error| match error {
+                    ExecutionError::Overflow(op, ts, duration) => {
+                        ExecutionError::Overflow(op, duration, ts)
+                    }
+                    error => error,
+                })
+            }
             (left, right) => Err(ExecutionError::UnsupportedBinaryOperator(
                 "add", left, right,
             )),
@@ -2525,16 +2498,24 @@ impl ops::Sub<Value> for Value {
 
             (Value::Float(l), Value::Float(r)) => Value::Float(l - r).into(),
 
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             (Value::Duration(l), Value::Duration(r)) => l
-                .checked_sub(&r)
+                .checked_sub(r)
+                .filter(|result| !crate::common::types::duration::out_of_range(result))
                 .ok_or_else(|| ExecutionError::Overflow("sub", l.into(), r.into()))
                 .map(Value::Duration),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             (Value::Timestamp(l), Value::Duration(r)) => checked_op(TsOp::Sub, &l, &r),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             (Value::Timestamp(l), Value::Timestamp(r)) => {
-                Value::Duration(l.signed_duration_since(r)).into()
+                let result = l
+                    .duration_since(r)
+                    .ok_or_else(|| ExecutionError::Overflow("sub", l.into(), r.into()))?;
+                if crate::common::types::duration::out_of_range(&result) {
+                    Err(ExecutionError::Overflow("sub", l.into(), r.into()))
+                } else {
+                    Value::Duration(result).into()
+                }
             }
             (left, right) => Err(ExecutionError::UnsupportedBinaryOperator(
                 "sub", left, right,
@@ -2628,13 +2609,13 @@ impl ops::Rem<Value> for Value {
 
 /// Op represents a binary arithmetic operation supported on a timestamp
 ///
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 enum TsOp {
     Add,
     Sub,
 }
 
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 impl TsOp {
     fn str(&self) -> &'static str {
         match self {
@@ -2646,22 +2627,18 @@ impl TsOp {
 
 /// Performs a checked arithmetic operation [`TsOp`] on a timestamp and a duration and ensures that
 /// the resulting timestamp does not overflow the data type internal limits, as well as the timestamp
-/// limits defined in the cel-spec. See [`MAX_TIMESTAMP`] and [`MIN_TIMESTAMP`] for more details.
-#[cfg(feature = "chrono")]
-fn checked_op(
-    op: TsOp,
-    lhs: &chrono::DateTime<chrono::FixedOffset>,
-    rhs: &chrono::Duration,
-) -> ResolveResult {
+/// limits defined in the cel-spec.
+#[cfg(feature = "datetime")]
+fn checked_op(op: TsOp, lhs: &crate::datetime::Timestamp, rhs: &time::Duration) -> ResolveResult {
     // Add lhs and rhs together, checking for data type overflow
     let result = match op {
-        TsOp::Add => lhs.checked_add_signed(*rhs),
-        TsOp::Sub => lhs.checked_sub_signed(*rhs),
+        TsOp::Add => lhs.checked_add(*rhs),
+        TsOp::Sub => lhs.checked_sub(*rhs),
     }
     .ok_or_else(|| ExecutionError::Overflow(op.str(), (*lhs).into(), (*rhs).into()))?;
 
     // Check for cel-spec limits
-    if result > *MAX_TIMESTAMP || result < *MIN_TIMESTAMP {
+    if !crate::common::types::timestamp::in_range(&result) {
         Err(ExecutionError::Overflow(
             op.str(),
             (*lhs).into(),
@@ -2885,11 +2862,11 @@ mod tests {
         assert_eq!(program.execute(&ctx), Ok(true.into()));
     }
 
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     #[test]
-    fn test_chrono_args_still_extract_correctly() {
-        fn check(d: chrono::Duration, t: chrono::DateTime<chrono::FixedOffset>) -> bool {
-            d == chrono::Duration::seconds(5) && t.timestamp() == 0
+    fn test_datetime_args_extract_correctly() {
+        fn check(d: time::Duration, t: crate::datetime::Timestamp) -> bool {
+            d == time::Duration::seconds(5) && t.as_offset_datetime().unix_timestamp() == 0
         }
 
         let mut ctx = Context::default();
@@ -4571,7 +4548,7 @@ mod tests {
             );
         }
 
-        #[cfg(feature = "chrono")]
+        #[cfg(feature = "datetime")]
         #[test]
         fn well_known_types_resolve() {
             let context = Context::default();

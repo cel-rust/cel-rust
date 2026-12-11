@@ -73,10 +73,10 @@ body:
     id: features
     attributes:
       label: Cargo features enabled
-      description: Default is `regex` + `chrono`.
+      description: Default is `regex` + `datetime`.
       options:
         - label: regex
-        - label: chrono
+        - label: datetime
         - label: json
         - label: bytes
         - label: parser_pratt (experimental hand-written parser)
@@ -85,8 +85,8 @@ body:
     id: rust-version
     attributes:
       label: Rust version
-      description: Output of `rustc --version`. MSRV is 1.86.0.
-      placeholder: "rustc 1.86.0 (...)"
+      description: Output of `rustc --version`. MSRV is 1.89.0.
+      placeholder: "rustc 1.89.0 (...)"
     validations:
       required: true
 

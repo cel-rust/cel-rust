@@ -1,8 +1,8 @@
 use crate::Value;
 use base64::prelude::*;
-#[cfg(feature = "chrono")]
-use chrono::Duration;
 use thiserror::Error;
+#[cfg(feature = "datetime")]
+use time::Duration;
 
 #[derive(Debug, Clone, Error)]
 #[error("unable to convert value to json: {0:?}")]
@@ -12,7 +12,7 @@ pub enum ConvertToJsonError<'a> {
     #[error("unable to convert value to json: {0:?}")]
     Value(&'a Value),
 
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     /// The duration is too large to convert to nanoseconds. Any duration of 2^63
     /// nanoseconds or more will overflow. We'll return the duration type in the
     /// error message.
@@ -56,12 +56,15 @@ impl Value {
             Value::Bool(b) => b.into(),
             Value::Bytes(ref b) => BASE64_STANDARD.encode(b.as_slice()).to_string().into(),
             Value::Null => serde_json::Value::Null,
-            #[cfg(feature = "chrono")]
-            Value::Timestamp(ref dt) => dt.to_rfc3339().into(),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
+            Value::Timestamp(ref dt) => dt
+                .to_rfc3339()
+                .ok_or(ConvertToJsonError::Value(self))?
+                .into(),
+            #[cfg(feature = "datetime")]
             Value::Duration(ref v) => serde_json::Value::Number(serde_json::Number::from(
-                v.num_nanoseconds()
-                    .ok_or(ConvertToJsonError::DurationOverflow(v))?,
+                i64::try_from(v.whole_nanoseconds())
+                    .map_err(|_| ConvertToJsonError::DurationOverflow(v))?,
             )),
             Value::Opaque(ref opaque) => (**opaque).json().unwrap_or(serde_json::Value::Null),
             _ => return Err(ConvertToJsonError::Value(self)),
@@ -73,10 +76,10 @@ impl Value {
 mod tests {
     use crate::objects::Map;
     use crate::Value as CelValue;
-    #[cfg(feature = "chrono")]
-    use chrono::Duration;
     use serde_json::json;
     use std::collections::HashMap;
+    #[cfg(feature = "datetime")]
+    use time::Duration;
 
     #[test]
     fn test_cel_value_to_json() {
@@ -99,7 +102,7 @@ mod tests {
             ),
         ];
 
-        #[cfg(feature = "chrono")]
+        #[cfg(feature = "datetime")]
         if true {
             tests.push((
                 json!(1_000_000_000),

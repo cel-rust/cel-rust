@@ -10,6 +10,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  msrv:
+    name: Minimum supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.89.0
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Check workspace at MSRV
+        run: cargo +1.89.0 check --workspace --all-features --all-targets
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -31,7 +40,7 @@ jobs:
           cargo test -p cel --verbose
           cargo test -p cel --verbose --features json
           cargo test -p cel --verbose --features regex
-          cargo test -p cel --verbose --features chrono
+          cargo test -p cel --verbose --features datetime
   conformance:
     name: Conformance
     runs-on: ubuntu-latest
@@ -80,7 +89,7 @@ jobs:
       - name: Run example-variables
         run: cargo run --bin example-variables --manifest-path example/Cargo.toml
       - name: Run example-functions
-        run: cargo run --bin example-functions --manifest-path example/Cargo.toml --features chrono
+        run: cargo run --bin example-functions --manifest-path example/Cargo.toml --features datetime
       - name: Run example-threads
         run: cargo run --bin example-threads --manifest-path example/Cargo.toml
       - name: Run example-serde

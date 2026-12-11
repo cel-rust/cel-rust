@@ -11,9 +11,7 @@ use serde::{
 use std::{collections::HashMap, fmt::Display, iter::FromIterator, sync::Arc};
 use thiserror::Error;
 
-#[cfg(feature = "chrono")]
-use chrono::FixedOffset;
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 use serde::ser::SerializeStruct;
 
 pub struct Serializer;
@@ -42,7 +40,7 @@ pub struct KeySerializer;
 ///     .add_variable(
 ///         "foo",
 ///         MyStruct {
-///             dur: chrono::Duration::hours(2).into(),
+///             dur: time::Duration::hours(2).into(),
 ///         },
 ///     )
 ///     .unwrap();
@@ -51,11 +49,11 @@ pub struct KeySerializer;
 /// let value = program.execute(&context).unwrap();
 /// assert_eq!(value, true.into());
 /// ```
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
-pub struct Duration(pub chrono::Duration);
+pub struct Duration(pub time::Duration);
 
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 impl Duration {
     // Since serde can't natively represent durations, we serialize a special
     // newtype to indicate we want to rebuild the duration in the result, while
@@ -66,38 +64,38 @@ impl Duration {
     const NANOS_FIELD: &str = "nanos";
 }
 
-#[cfg(feature = "chrono")]
-impl From<Duration> for chrono::Duration {
+#[cfg(feature = "datetime")]
+impl From<Duration> for time::Duration {
     fn from(value: Duration) -> Self {
         value.0
     }
 }
 
-#[cfg(feature = "chrono")]
-impl From<chrono::Duration> for Duration {
-    fn from(value: chrono::Duration) -> Self {
+#[cfg(feature = "datetime")]
+impl From<time::Duration> for Duration {
+    fn from(value: time::Duration) -> Self {
         Self(value)
     }
 }
 
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 impl ser::Serialize for Duration {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: ser::Serializer,
     {
-        // chrono::Duration's Serialize impl isn't stable yet and relies on
-        // private fields, so attempt to mimic serde's default impl for std
-        // Duration.
-        struct DurationProxy(chrono::Duration);
+        struct DurationProxy(time::Duration);
         impl Serialize for DurationProxy {
             fn serialize<S: ser::Serializer>(
                 &self,
                 serializer: S,
             ) -> std::result::Result<S::Ok, S::Error> {
                 let mut s = serializer.serialize_struct(Duration::STRUCT_NAME, 2)?;
-                s.serialize_field(Duration::SECS_FIELD, &self.0.num_seconds())?;
-                s.serialize_field(Duration::NANOS_FIELD, &i64::from(self.0.subsec_nanos()))?;
+                s.serialize_field(Duration::SECS_FIELD, &self.0.whole_seconds())?;
+                s.serialize_field(
+                    Duration::NANOS_FIELD,
+                    &i64::from(self.0.subsec_nanoseconds()),
+                )?;
                 s.end()
             }
         }
@@ -128,7 +126,7 @@ impl ser::Serialize for Duration {
 ///     .add_variable(
 ///         "foo",
 ///         MyStruct {
-///             ts: chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+///             ts: "2025-01-01T00:00:00Z".parse::<cel::datetime::Timestamp>()
 ///                 .unwrap()
 ///                 .into(),
 ///         },
@@ -139,11 +137,11 @@ impl ser::Serialize for Duration {
 /// let value = program.execute(&context).unwrap();
 /// assert_eq!(value, true.into());
 /// ```
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
-pub struct Timestamp(pub chrono::DateTime<FixedOffset>);
+pub struct Timestamp(pub crate::datetime::Timestamp);
 
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 impl Timestamp {
     // Since serde can't natively represent timestamps, we serialize a special
     // newtype to indicate we want to rebuild the timestamp in the result,
@@ -151,27 +149,38 @@ impl Timestamp {
     const NAME: &str = "$__cel_private_Timestamp";
 }
 
-#[cfg(feature = "chrono")]
-impl From<Timestamp> for chrono::DateTime<FixedOffset> {
+#[cfg(feature = "datetime")]
+impl From<Timestamp> for crate::datetime::Timestamp {
     fn from(value: Timestamp) -> Self {
         value.0
     }
 }
 
-#[cfg(feature = "chrono")]
-impl From<chrono::DateTime<FixedOffset>> for Timestamp {
-    fn from(value: chrono::DateTime<FixedOffset>) -> Self {
+#[cfg(feature = "datetime")]
+impl From<crate::datetime::Timestamp> for Timestamp {
+    fn from(value: crate::datetime::Timestamp) -> Self {
         Self(value)
     }
 }
 
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
+impl From<time::OffsetDateTime> for Timestamp {
+    fn from(value: time::OffsetDateTime) -> Self {
+        Self(value.into())
+    }
+}
+
+#[cfg(feature = "datetime")]
 impl ser::Serialize for Timestamp {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: ser::Serializer,
     {
-        serializer.serialize_newtype_struct(Self::NAME, &self.0)
+        let value = self
+            .0
+            .to_rfc3339()
+            .ok_or_else(|| ser::Error::custom("timestamp out of range"))?;
+        serializer.serialize_newtype_struct(Self::NAME, &value)
     }
 }
 
@@ -309,9 +318,9 @@ impl ser::Serializer for Serializer {
         T: ?Sized + Serialize,
     {
         match name {
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Duration::NAME => value.serialize(TimeSerializer::Duration),
-            #[cfg(feature = "chrono")]
+            #[cfg(feature = "datetime")]
             Timestamp::NAME => value.serialize(TimeSerializer::Timestamp),
             _ => value.serialize(self),
         }
@@ -405,7 +414,7 @@ pub struct SerializeStructVariant {
     map: HashMap<Key, Value>,
 }
 
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 #[derive(Debug, Default)]
 struct SerializeTimestamp {
     secs: i64,
@@ -546,7 +555,7 @@ impl ser::SerializeStructVariant for SerializeStructVariant {
     }
 }
 
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 impl ser::SerializeStruct for SerializeTimestamp {
     type Ok = Value;
     type Error = SerializationError;
@@ -588,10 +597,10 @@ impl ser::SerializeStruct for SerializeTimestamp {
     }
 
     fn end(self) -> std::result::Result<Self::Ok, Self::Error> {
-        Ok(chrono::Duration::seconds(self.secs)
-            .checked_add(&chrono::Duration::nanoseconds(self.nanos.into()))
-            .unwrap()
-            .into())
+        time::Duration::seconds(self.secs)
+            .checked_add(time::Duration::nanoseconds(self.nanos.into()))
+            .map(Into::into)
+            .ok_or_else(|| SerializationError::SerdeError("duration out of range".to_owned()))
     }
 }
 
@@ -784,14 +793,14 @@ impl ser::Serializer for KeySerializer {
     }
 }
 
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 #[derive(Debug)]
 enum TimeSerializer {
     Duration,
     Timestamp,
 }
 
-#[cfg(feature = "chrono")]
+#[cfg(feature = "datetime")]
 impl ser::Serializer for TimeSerializer {
     type Ok = Value;
     type Error = SerializationError;
@@ -826,7 +835,7 @@ impl ser::Serializer for TimeSerializer {
                 "expected Timestamp string with Timestamp marker newtype struct".to_owned(),
             ));
         }
-        Ok(v.parse::<chrono::DateTime<FixedOffset>>()
+        Ok(v.parse::<crate::datetime::Timestamp>()
             .map_err(|e| SerializationError::SerdeError(e.to_string()))?
             .into())
     }
@@ -974,13 +983,14 @@ impl ser::Serializer for TimeSerializer {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     use super::{Duration, Timestamp};
     use crate::{objects::Key, to_value, Value};
     use crate::{Context, Program};
-    use chrono::FixedOffset;
     use serde::Serialize;
     use serde_bytes::Bytes;
+    #[cfg(feature = "datetime")]
+    use std::str::FromStr;
     use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
     macro_rules! primitive_test {
@@ -1220,7 +1230,7 @@ mod tests {
         assert_eq!(map, expected)
     }
 
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     #[derive(Serialize)]
     struct TestTimeTypes {
         dur: Duration,
@@ -1229,11 +1239,11 @@ mod tests {
 
     /// A duration past an `i64` count of nanoseconds keeps its nanoseconds,
     /// as far as `google.protobuf.Duration` goes.
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     #[test]
     fn test_longest_durations() {
         let longest =
-            chrono::Duration::seconds(315_576_000_000) + chrono::Duration::nanoseconds(999_999_999);
+            time::Duration::seconds(315_576_000_000) + time::Duration::nanoseconds(999_999_999);
         for duration in [longest, -longest] {
             assert_eq!(
                 to_value(Duration::from(duration)).unwrap(),
@@ -1242,36 +1252,34 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     #[test]
     fn test_time_types() {
         let tests = to_value([
             TestTimeTypes {
-                dur: chrono::Duration::milliseconds(1527).into(),
-                ts: chrono::DateTime::parse_from_rfc3339("1996-12-19T16:39:57-08:00")
+                dur: time::Duration::milliseconds(1527).into(),
+                ts: crate::datetime::Timestamp::from_str("1996-12-19T16:39:57-08:00")
                     .unwrap()
                     .into(),
             },
-            // Let's test chrono::Duration's particular handling around math
+            // Let's test time::Duration's particular handling around math
             // and negatives and timestamps from BCE.
             TestTimeTypes {
-                dur: chrono::Duration::milliseconds(-1527).into(),
+                dur: time::Duration::milliseconds(-1527).into(),
                 ts: "-0001-12-01T00:00:00-08:00"
-                    .parse::<chrono::DateTime<FixedOffset>>()
+                    .parse::<crate::datetime::Timestamp>()
                     .unwrap()
                     .into(),
             },
             TestTimeTypes {
-                dur: (chrono::Duration::seconds(1) - chrono::Duration::nanoseconds(1000000001))
-                    .into(),
-                ts: chrono::DateTime::parse_from_rfc3339("0001-12-01T00:00:00+08:00")
+                dur: (time::Duration::seconds(1) - time::Duration::nanoseconds(1000000001)).into(),
+                ts: crate::datetime::Timestamp::from_str("0001-12-01T00:00:00+08:00")
                     .unwrap()
                     .into(),
             },
             TestTimeTypes {
-                dur: (chrono::Duration::seconds(-1) + chrono::Duration::nanoseconds(1000000001))
-                    .into(),
-                ts: chrono::DateTime::parse_from_rfc3339("1996-12-19T16:39:57-08:00")
+                dur: (time::Duration::seconds(-1) + time::Duration::nanoseconds(1000000001)).into(),
+                ts: crate::datetime::Timestamp::from_str("1996-12-19T16:39:57-08:00")
                     .unwrap()
                     .into(),
             },
@@ -1280,10 +1288,10 @@ mod tests {
         let expected: Value = vec![
             Value::Map(
                 HashMap::<_, Value>::from([
-                    ("dur", chrono::Duration::milliseconds(1527).into()),
+                    ("dur", time::Duration::milliseconds(1527).into()),
                     (
                         "ts",
-                        chrono::DateTime::parse_from_rfc3339("1996-12-19T16:39:57-08:00")
+                        crate::datetime::Timestamp::from_str("1996-12-19T16:39:57-08:00")
                             .unwrap()
                             .into(),
                     ),
@@ -1292,11 +1300,11 @@ mod tests {
             ),
             Value::Map(
                 HashMap::<_, Value>::from([
-                    ("dur", chrono::Duration::nanoseconds(-1527000000).into()),
+                    ("dur", time::Duration::nanoseconds(-1527000000).into()),
                     (
                         "ts",
                         "-0001-12-01T00:00:00-08:00"
-                            .parse::<chrono::DateTime<FixedOffset>>()
+                            .parse::<crate::datetime::Timestamp>()
                             .unwrap()
                             .into(),
                     ),
@@ -1305,10 +1313,10 @@ mod tests {
             ),
             Value::Map(
                 HashMap::<_, Value>::from([
-                    ("dur", chrono::Duration::nanoseconds(-1).into()),
+                    ("dur", time::Duration::nanoseconds(-1).into()),
                     (
                         "ts",
-                        chrono::DateTime::parse_from_rfc3339("0001-12-01T00:00:00+08:00")
+                        crate::datetime::Timestamp::from_str("0001-12-01T00:00:00+08:00")
                             .unwrap()
                             .into(),
                     ),
@@ -1317,10 +1325,10 @@ mod tests {
             ),
             Value::Map(
                 HashMap::<_, Value>::from([
-                    ("dur", chrono::Duration::nanoseconds(1).into()),
+                    ("dur", time::Duration::nanoseconds(1).into()),
                     (
                         "ts",
-                        chrono::DateTime::parse_from_rfc3339("1996-12-19T16:39:57-08:00")
+                        crate::datetime::Timestamp::from_str("1996-12-19T16:39:57-08:00")
                             .unwrap()
                             .into(),
                     ),
@@ -1341,39 +1349,35 @@ mod tests {
         assert_eq!(value, true.into());
     }
 
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "datetime")]
     #[cfg(feature = "json")]
     #[test]
     fn test_time_json() {
-        use chrono::FixedOffset;
-
         // Test that Durations and Timestamps serialize correctly with
         // serde_json.
         let tests = [
             TestTimeTypes {
-                dur: chrono::Duration::milliseconds(1527).into(),
-                ts: chrono::DateTime::parse_from_rfc3339("1996-12-19T16:39:57-08:00")
+                dur: time::Duration::milliseconds(1527).into(),
+                ts: crate::datetime::Timestamp::from_str("1996-12-19T16:39:57-08:00")
                     .unwrap()
                     .into(),
             },
             TestTimeTypes {
-                dur: chrono::Duration::milliseconds(-1527).into(),
+                dur: time::Duration::milliseconds(-1527).into(),
                 ts: "-0001-12-01T00:00:00-08:00"
-                    .parse::<chrono::DateTime<FixedOffset>>()
+                    .parse::<crate::datetime::Timestamp>()
                     .unwrap()
                     .into(),
             },
             TestTimeTypes {
-                dur: (chrono::Duration::seconds(1) - chrono::Duration::nanoseconds(1000000001))
-                    .into(),
-                ts: chrono::DateTime::parse_from_rfc3339("0001-12-01T00:00:00+08:00")
+                dur: (time::Duration::seconds(1) - time::Duration::nanoseconds(1000000001)).into(),
+                ts: crate::datetime::Timestamp::from_str("0001-12-01T00:00:00+08:00")
                     .unwrap()
                     .into(),
             },
             TestTimeTypes {
-                dur: (chrono::Duration::seconds(-1) + chrono::Duration::nanoseconds(1000000001))
-                    .into(),
-                ts: chrono::DateTime::parse_from_rfc3339("1996-12-19T16:39:57-08:00")
+                dur: (time::Duration::seconds(-1) + time::Duration::nanoseconds(1000000001)).into(),
+                ts: crate::datetime::Timestamp::from_str("1996-12-19T16:39:57-08:00")
                     .unwrap()
                     .into(),
             },
