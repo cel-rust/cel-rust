@@ -88,21 +88,18 @@ pub(super) fn proto_value_to_cel_value(
 /// The `google.protobuf.Duration` `duration` as a CEL `duration`: its `nanos`
 /// have the sign of its `seconds`, or are the whole duration.
 fn duration_value(duration: prost_types::Duration) -> Result<CelValue, ConversionError> {
-    chrono::Duration::try_seconds(duration.seconds)
-        .and_then(|seconds| {
-            seconds.checked_add(&chrono::Duration::nanoseconds(duration.nanos.into()))
-        })
+    cel::Duration::new(duration.seconds, duration.nanos)
         .map(CelValue::Duration)
-        .ok_or_else(|| ConversionError::Unsupported(format!("duration {duration:?}")))
+        .map_err(|_| ConversionError::Unsupported(format!("duration {duration:?}")))
 }
 
 /// The `google.protobuf.Timestamp` `timestamp` as a CEL `timestamp`, in UTC.
 fn timestamp_value(timestamp: prost_types::Timestamp) -> Result<CelValue, ConversionError> {
-    u32::try_from(timestamp.nanos)
-        .ok()
-        .and_then(|nanos| chrono::DateTime::from_timestamp(timestamp.seconds, nanos))
-        .map(|utc| CelValue::Timestamp(utc.fixed_offset()))
-        .ok_or_else(|| ConversionError::Unsupported(format!("timestamp {timestamp:?}")))
+    let nanos = u32::try_from(timestamp.nanos)
+        .map_err(|_| ConversionError::Unsupported(format!("timestamp {timestamp:?}")))?;
+    cel::Timestamp::new(timestamp.seconds, nanos)
+        .map(CelValue::Timestamp)
+        .map_err(|_| ConversionError::Unsupported(format!("timestamp {timestamp:?}")))
 }
 
 /// The name of the message type `any` holds: its `type_url` past the last `/`.
@@ -261,14 +258,17 @@ mod tests {
     #[test]
     fn a_duration_takes_the_sign_of_its_seconds_and_nanos() {
         for (seconds, nanos, expected) in [
-            (1, 500_000_000, chrono::Duration::milliseconds(1_500)),
-            (-1, -500_000_000, chrono::Duration::milliseconds(-1_500)),
-            (0, -1, chrono::Duration::nanoseconds(-1)),
+            (1, 500_000_000, cel::Duration::new(1, 500_000_000).unwrap()),
+            (
+                -1,
+                -500_000_000,
+                cel::Duration::new(-1, -500_000_000).unwrap(),
+            ),
+            (0, -1, cel::Duration::new(0, -1).unwrap()),
             (
                 -315_576_000_000,
                 -999_999_999,
-                chrono::Duration::seconds(-315_576_000_000)
-                    - chrono::Duration::nanoseconds(999_999_999),
+                cel::Duration::new(-315_576_000_000, -999_999_999).unwrap(),
             ),
         ] {
             let duration = prost_types::Duration { seconds, nanos };
@@ -285,8 +285,7 @@ mod tests {
             seconds: 253_402_300_799,
             nanos: 999_999_999,
         };
-        let expected =
-            chrono::DateTime::parse_from_rfc3339("9999-12-31T23:59:59.999999999Z").unwrap();
+        let expected: cel::Timestamp = "9999-12-31T23:59:59.999999999Z".parse().unwrap();
         assert!(matches!(timestamp_value(timestamp), Ok(Value::Timestamp(t)) if t == expected));
 
         let timestamp = prost_types::Timestamp {
@@ -294,5 +293,32 @@ mod tests {
             nanos: -1,
         };
         assert!(timestamp_value(timestamp).is_err());
+    }
+
+    #[test]
+    fn invalid_protobuf_time_values_are_rejected() {
+        for (seconds, nanos) in [
+            (315_576_000_001, 0),
+            (-315_576_000_001, 0),
+            (0, 1_000_000_000),
+            (1, -1),
+            (-1, 1),
+        ] {
+            assert!(
+                duration_value(prost_types::Duration { seconds, nanos }).is_err(),
+                "{seconds}s {nanos}ns"
+            );
+        }
+        for (seconds, nanos) in [
+            (-62_135_596_801, 0),
+            (253_402_300_800, 0),
+            (0, -1),
+            (0, 1_000_000_000),
+        ] {
+            assert!(
+                timestamp_value(prost_types::Timestamp { seconds, nanos }).is_err(),
+                "{seconds}s {nanos}ns"
+            );
+        }
     }
 }

@@ -16,17 +16,17 @@ pub(crate) const MIN_NANOS: i128 = -MAX_NANOS;
 
 /// Whether `d` is past the range of a CEL duration, [`MIN_NANOS`] to
 /// [`MAX_NANOS`].
-pub(crate) fn out_of_range(d: &chrono::Duration) -> bool {
+pub(crate) fn out_of_range(d: &time::Duration) -> bool {
     !(MIN_NANOS..=MAX_NANOS).contains(&nanos(d))
 }
 
 /// `d` in nanoseconds, which an `i128` always holds.
-fn nanos(d: &chrono::Duration) -> i128 {
-    i128::from(d.num_seconds()) * 1_000_000_000 + i128::from(d.subsec_nanos())
+fn nanos(d: &time::Duration) -> i128 {
+    i128::from(d.whole_seconds()) * 1_000_000_000 + i128::from(d.subsec_nanoseconds())
 }
 
 /// A CEL `google.protobuf.Duration`, of type
-/// [`DURATION_TYPE`](super::DURATION_TYPE): a [`chrono::Duration`].
+/// [`DURATION_TYPE`](super::DURATION_TYPE).
 ///
 /// It adds to and subtracts from another `duration`, and adds to a
 /// `timestamp`. A `duration` is limited to the range of
@@ -34,22 +34,22 @@ fn nanos(d: &chrono::Duration) -> i128 {
 /// `315576000000.999999999s`, so an operation whose result is past it fails.
 /// It only compares, and is only equal, to another `duration`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Duration(chrono::Duration);
+pub struct Duration(crate::Duration);
 
 impl Duration {
-    /// The [`chrono::Duration`].
-    pub fn into_inner(self) -> chrono::Duration {
+    /// Returns the underlying CEL duration.
+    pub fn into_inner(self) -> crate::Duration {
         self.0
     }
 
-    /// A reference to the [`chrono::Duration`].
-    pub fn inner(&self) -> &chrono::Duration {
+    /// A reference to the underlying CEL duration.
+    pub fn inner(&self) -> &crate::Duration {
         &self.0
     }
 }
 
 impl Deref for Duration {
-    type Target = chrono::Duration;
+    type Target = crate::Duration;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -120,10 +120,7 @@ impl Adder for Duration {
                     (rhs as &dyn Val).try_into().unwrap_or(Value::Null),
                 )
             };
-            let result = self.0.checked_add(&rhs.0).ok_or_else(overflow)?;
-            if out_of_range(&result) {
-                return Err(overflow());
-            }
+            let result = self.0.checked_add(rhs.0).ok_or_else(overflow)?;
             Ok(CowVal::owned(Duration(result)))
         } else if let Some(rhs) = rhs.downcast_ref::<CelTimestamp>() {
             // duration + timestamp commutes; reuse the timestamp range checks,
@@ -167,10 +164,7 @@ impl Subtractor for Duration {
                     (rhs as &dyn Val).try_into().unwrap_or(Value::Null),
                 )
             };
-            let result = self.0.checked_sub(&rhs.0).ok_or_else(overflow)?;
-            if out_of_range(&result) {
-                return Err(overflow());
-            }
+            let result = self.0.checked_sub(rhs.0).ok_or_else(overflow)?;
             Ok(CowVal::owned(Duration(result)))
         } else {
             Err(ExecutionError::unsupported_binary_operator(
@@ -182,23 +176,23 @@ impl Subtractor for Duration {
 
 impl Zeroer for Duration {
     fn is_zero_value(&self) -> bool {
-        self.0.is_zero()
+        self.0.seconds() == 0 && self.0.nanos() == 0
     }
 }
 
-impl From<chrono::Duration> for Duration {
-    fn from(duration: chrono::Duration) -> Self {
+impl From<crate::Duration> for Duration {
+    fn from(duration: crate::Duration) -> Self {
         Self(duration)
     }
 }
 
-impl From<Duration> for chrono::Duration {
+impl From<Duration> for crate::Duration {
     fn from(duration: Duration) -> Self {
         duration.0
     }
 }
 
-impl<'v> TryFrom<Box<dyn Val + 'v>> for chrono::Duration {
+impl<'v> TryFrom<Box<dyn Val + 'v>> for crate::Duration {
     type Error = Box<dyn Val + 'v>;
 
     fn try_from(value: Box<dyn Val + 'v>) -> Result<Self, Self::Error> {
@@ -209,7 +203,7 @@ impl<'v> TryFrom<Box<dyn Val + 'v>> for chrono::Duration {
     }
 }
 
-impl<'a, 'v> TryFrom<&'a (dyn Val + 'v)> for &'a chrono::Duration {
+impl<'a, 'v> TryFrom<&'a (dyn Val + 'v)> for &'a crate::Duration {
     type Error = &'a (dyn Val + 'v);
     fn try_from(value: &'a (dyn Val + 'v)) -> Result<Self, Self::Error> {
         if let Some(d) = value.downcast_ref::<Duration>() {
@@ -219,20 +213,22 @@ impl<'a, 'v> TryFrom<&'a (dyn Val + 'v)> for &'a chrono::Duration {
     }
 }
 
-fn get_milliseconds(this: &Duration) -> CelInt {
-    CelInt::from(this.inner().num_milliseconds())
+fn get_milliseconds(this: &Duration) -> Result<CelInt, ExecutionError> {
+    i64::try_from(this.inner().total_nanos() / 1_000_000)
+        .map(CelInt::from)
+        .map_err(|_| ExecutionError::function_error("getMilliseconds", "duration out of range"))
 }
 
 fn get_seconds(this: &Duration) -> CelInt {
-    CelInt::from(this.inner().num_seconds())
+    CelInt::from(this.inner().seconds())
 }
 
 fn get_minutes(this: &Duration) -> CelInt {
-    CelInt::from(this.inner().num_minutes())
+    CelInt::from(this.inner().seconds() / 60)
 }
 
 fn get_hours(this: &Duration) -> CelInt {
-    CelInt::from(this.inner().num_hours())
+    CelInt::from(this.inner().seconds() / 3_600)
 }
 
 fn duration_from_string(this: &CelString<'_>) -> Result<Duration, ExecutionError> {
@@ -244,7 +240,9 @@ fn duration_from_string(this: &CelString<'_>) -> Result<Duration, ExecutionError
             "range error parsing duration",
         ));
     }
-    Ok(Duration::from(d))
+    crate::Duration::from_time(d)
+        .map(Duration::from)
+        .map_err(|_| ExecutionError::function_error("duration", "range error parsing duration"))
 }
 
 fn duration_from_duration(this: &Duration) -> Duration {
@@ -267,7 +265,7 @@ pub(crate) fn stdlib(env: &mut crate::Env) {
     crate::add_member_overload!(env, fn get_seconds: (Duration) -> CelInt,
         id = "duration_to_seconds")
     .expect("Must be unique id");
-    crate::add_member_overload!(env, fn get_milliseconds: (Duration) -> CelInt,
+    crate::add_member_overload!(env, fn get_milliseconds: (Duration) -> Result<CelInt>,
         id = "duration_to_millis")
     .expect("Must be unique id");
 }

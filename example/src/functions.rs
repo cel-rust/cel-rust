@@ -1,7 +1,8 @@
 #![allow(clippy::too_many_arguments)]
 use cel::extractors::This;
-use cel::{Context, Env, ExecutionError, FunctionContext, ResolveResult, Value};
-use chrono::{DateTime, Duration, FixedOffset};
+use cel::{
+    Context, Duration, Env, ExecutionError, FunctionContext, ResolveResult, Timestamp, Value,
+};
 use std::sync::Arc;
 
 fn main() {
@@ -61,8 +62,8 @@ fn primitives(
     _e: Arc<String>,
     _f: Arc<Vec<u8>>,
     _g: Duration,
-    _h: DateTime<FixedOffset>,
+    _h: Timestamp,
     _i: Arc<Vec<Value>>,
 ) -> Duration {
-    Duration::zero()
+    Duration::new(0, 0).unwrap()
 }

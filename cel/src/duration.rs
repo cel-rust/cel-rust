@@ -1,5 +1,4 @@
 use crate::common::types::duration::{MAX_NANOS, MIN_NANOS};
-use chrono::Duration;
 use nom::branch::alt;
 use nom::bytes::complete::tag;
 use nom::character::complete::char;
@@ -7,6 +6,7 @@ use nom::combinator::{map, opt};
 use nom::multi::many1;
 use nom::number::complete::recognize_float_or_exceptions;
 use nom::IResult;
+use time::Duration;
 
 /// Parses a duration string into a [`Duration`]. Duration strings support the
 /// following grammar:
@@ -30,17 +30,22 @@ use nom::IResult;
 pub fn parse_duration(i: &str) -> IResult<&str, Duration> {
     let (i, neg) = opt(parse_negative)(i)?;
     if i == "0" {
-        return Ok((i, Duration::zero()));
+        return Ok((i, Duration::ZERO));
     }
     let (i, components) = many1(parse_number_unit)(i)?;
-    let mut duration = Duration::zero();
+    let mut duration = Duration::ZERO;
     for component in components {
-        duration = match duration.checked_add(&component) {
+        duration = match duration.checked_add(component) {
             Some(duration) => duration,
             None => return Err(too_large(i)),
         };
     }
-    Ok((i, duration * if neg.is_some() { -1 } else { 1 }))
+    let duration = if neg.is_some() {
+        duration.checked_neg().ok_or_else(|| too_large(i))?
+    } else {
+        duration
+    };
+    Ok((i, duration))
 }
 
 fn too_large(i: &str) -> nom::Err<nom::error::Error<&str>> {
@@ -191,8 +196,8 @@ fn whole_nanos(magnitude: &str, unit: Unit) -> Option<i128> {
 /// Formats a [`Duration`] as CEL's `string()` does: whole seconds, plus a
 /// trimmed fractional part when non-zero, followed by `s` (e.g. `"1.5s"`).
 pub fn format_duration_seconds(d: &Duration) -> String {
-    let secs = d.num_seconds();
-    let nanos = d.subsec_nanos();
+    let secs = d.whole_seconds();
+    let nanos = d.subsec_nanoseconds();
     let sign = if secs < 0 || nanos < 0 { "-" } else { "" };
     let abs_secs = secs.unsigned_abs();
     let abs_nanos = nanos.unsigned_abs();
@@ -207,7 +212,7 @@ pub fn format_duration_seconds(d: &Duration) -> String {
 #[cfg(test)]
 mod tests {
     use crate::duration::{format_duration_seconds, parse_duration};
-    use chrono::Duration;
+    use time::Duration;
 
     fn assert_duration(input: &str, expected: Duration) {
         let (_, duration) = parse_duration(input).unwrap();
@@ -253,11 +258,11 @@ mod tests {
         "1ns" => Duration::nanoseconds(1),
         "1.1ns" => Duration::nanoseconds(1),
         "1.123us" => Duration::microseconds(1) + Duration::nanoseconds(123),
-        "0s" => Duration::zero(),
-        "0h0m0s" => Duration::zero(),
+        "0s" => Duration::ZERO,
+        "0h0m0s" => Duration::ZERO,
         "0h0m1s" => Duration::seconds(1),
-        "0" => Duration::zero(),
-        "-0" => Duration::zero(),
+        "0" => Duration::ZERO,
+        "-0" => Duration::ZERO,
         "9223372036854775807ns" => Duration::nanoseconds(i64::MAX),
         "-9223372036854775807ns" => Duration::nanoseconds(-i64::MAX),
     }
@@ -278,11 +283,11 @@ mod tests {
             ("5.s", Duration::seconds(5)),
             ("1.5ns", Duration::nanoseconds(1)),
             ("-1.5ns", Duration::nanoseconds(-1)),
-            ("1e-400s", Duration::zero()),
-            ("0e999999999999999999999s", Duration::zero()),
+            ("1e-400s", Duration::ZERO),
+            ("0e999999999999999999999s", Duration::ZERO),
             // Past the range of a duration, for the caller to report.
             ("infs", Duration::MAX),
-            ("-INFs", Duration::MIN),
+            ("-INFs", -Duration::MAX),
             ("1e400s", Duration::MAX),
             ("315576000001s", Duration::MAX),
         ] {
@@ -332,7 +337,7 @@ mod tests {
     }
 
     assert_duration_format_seconds! {
-        Duration::zero() => "0s",
+        Duration::ZERO => "0s",
         Duration::seconds(1_000_000) => "1000000s",
         Duration::seconds(1) + Duration::milliseconds(500) => "1.5s",
         Duration::seconds(-1) => "-1s",

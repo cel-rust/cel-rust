@@ -44,7 +44,7 @@
 //!
 //! `<` stands for all four comparisons. All of them support `==` and `!=`.
 //! `!`, `&&`, `||` and `? :` take `bool`s. `CelDuration` and `CelTimestamp`
-//! need the `chrono` feature.
+//! need the `datetime` feature.
 //!
 //! Everything else, `size()`, conversions such as `int(x)`, member functions
 //! such as `startsWith` and `hasValue`, is a function overload the standard
@@ -77,7 +77,6 @@ use std::borrow::Cow;
 pub(crate) mod bool;
 pub(crate) mod bytes;
 pub(crate) mod double;
-#[cfg(feature = "chrono")]
 pub(crate) mod duration;
 pub(crate) mod r#dyn;
 pub(crate) mod int;
@@ -87,7 +86,6 @@ pub(crate) mod null;
 pub(crate) mod optional;
 pub(crate) mod string;
 pub(crate) mod r#struct;
-#[cfg(feature = "chrono")]
 pub(crate) mod timestamp;
 pub(crate) mod type_val;
 pub(crate) mod uint;
@@ -98,7 +96,6 @@ use crate::common::value::{Builtin, BuiltinRef, Val};
 pub use bool::Bool as CelBool;
 pub use bytes::Bytes as CelBytes;
 pub use double::Double as CelDouble;
-#[cfg(feature = "chrono")]
 pub use duration::Duration as CelDuration;
 pub use int::Int as CelInt;
 pub use list::DefaultList as CelList;
@@ -112,7 +109,6 @@ pub use null::Null as CelNull;
 pub use optional::Optional as CelOptional;
 pub use r#struct::Struct as CelStruct;
 pub use string::String as CelString;
-#[cfg(feature = "chrono")]
 pub use timestamp::Timestamp as CelTimestamp;
 pub use type_val::CelType;
 pub use uint::UInt as CelUInt;

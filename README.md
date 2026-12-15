@@ -107,6 +107,31 @@ assert_eq!(program.execute(&context), Ok(true.into()));
 Custom functions can poll the handle through `FunctionContext::is_interrupted()` to return early from
 long-running work.
 
+### Date and time migration
+
+`cel::Timestamp` and `cel::Duration` are always available, with private, checked protobuf-style
+seconds and nanoseconds. `Value` variants, custom function arguments, `CelTimestamp` and
+`CelDuration` use these types rather than Chrono types. Construct them with
+`Timestamp::new(seconds, nanos)` or `Duration::new(seconds, nanos)`; both return a `Result`.
+Timestamp parsing and UTC date/time accessors are also available without a Cargo feature.
+
+The default `timezone` feature enables named IANA time zones; without it, UTC and numeric offsets
+remain supported. The old `datetime` feature is retained as an alias for `timezone`. The opt-in
+`chrono` and `time` features provide conversions to and from the respective library types.
+Conversions into CEL values are fallible, and conversion to Chrono duration is fallible.
+`SystemTime` and `std::time::Duration` conversions are fallible: the former depends on platform
+range and precision, and the latter cannot represent negative durations.
+
+Timestamps represent UTC instants; input offsets are not retained, and JSON/string output uses
+`Z` with a trimmed fractional part. A `:60` leap second is normalized to the following second
+with its fractional part; the original spelling is not preserved. Chrono leap-second values
+cannot be converted directly and are rejected. Named time zones use the bundled `tzdb`
+database. Unlike the previous Chrono backend, recurring IANA rules are extrapolated beyond
+the last recorded transition where available. Database versions, offsets and accepted names
+can also differ from Chrono's. For example, `America/New_York` observes summer daylight
+saving in year 9999 instead of keeping Chrono's final winter offset, and `Factory` is accepted.
+The workspace's minimum supported Rust version is 1.89.0.
+
 ## Goals
 
 This project aims to be a fully conformant Rust implementation of the

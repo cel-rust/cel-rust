@@ -2,7 +2,6 @@
 
 use cel::objects::{Key, Map};
 use cel::Value;
-use chrono::TimeZone;
 use libfuzzer_sys::fuzz_target;
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -71,14 +70,23 @@ fn arbitrary_value(
             5u64 => Value::String(arbitrary::Arbitrary::arbitrary(u)?),
             6u64 => Value::Bytes(arbitrary::Arbitrary::arbitrary(u)?),
             7u64 => Value::Bool(arbitrary::Arbitrary::arbitrary(u)?),
-            8u64 => Value::Duration(chrono::Duration::nanoseconds(
-                arbitrary::Arbitrary::arbitrary(u)?,
-            )),
-            9u64 => Value::Timestamp(
-                chrono::Utc
-                    .timestamp_nanos(arbitrary::Arbitrary::arbitrary(u)?)
-                    .into(),
-            ),
+            8u64 => {
+                let nanos = <i64 as arbitrary::Arbitrary>::arbitrary(u)?;
+                Value::Duration(
+                    cel::Duration::new(nanos / 1_000_000_000, (nanos % 1_000_000_000) as i32)
+                        .map_err(|_| arbitrary::Error::IncorrectFormat)?,
+                )
+            }
+            9u64 => {
+                let nanos = <i64 as arbitrary::Arbitrary>::arbitrary(u)?;
+                Value::Timestamp(
+                    cel::Timestamp::new(
+                        nanos.div_euclid(1_000_000_000),
+                        nanos.rem_euclid(1_000_000_000) as u32,
+                    )
+                    .map_err(|_| arbitrary::Error::IncorrectFormat)?,
+                )
+            }
             10u64 => Value::Null,
             _ => unreachable!(),
         },

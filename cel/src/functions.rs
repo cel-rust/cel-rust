@@ -319,7 +319,6 @@ mod tests {
         .for_each(assert_script);
     }
 
-    #[cfg(feature = "chrono")]
     #[test]
     fn test_timestamp() {
         [(
@@ -427,10 +426,6 @@ mod tests {
                 "timestamp('2023-01-01T05:30:00Z').getFullYear('-08:00') == 2022",
             ),
             (
-                "timestamp getMonth tz",
-                "timestamp('2023-01-01T05:30:00Z').getMonth('America/Los_Angeles') == 11",
-            ),
-            (
                 "timestamp getDayOfYear tz",
                 "timestamp('2023-01-01T05:30:00Z').getDayOfYear('-08:00') == 364",
             ),
@@ -449,10 +444,6 @@ mod tests {
             (
                 "timestamp getHours tz",
                 "timestamp('2023-05-28T23:00:00Z').getHours('05:30') == 4",
-            ),
-            (
-                "timestamp getMinutes tz",
-                "timestamp('2023-05-28T23:00:00Z').getMinutes('Asia/Kolkata') == 30",
             ),
             (
                 "timestamp getSeconds tz",
@@ -476,11 +467,6 @@ mod tests {
 
         [
             (
-                "timestamp tz unknown name",
-                "timestamp('2023-05-28T00:00:00Z').getHours('Mars/Base')",
-                "Error executing function 'timezone': unknown time zone Mars/Base",
-            ),
-            (
                 "timestamp tz offset hours out of range",
                 "timestamp('2023-05-28T00:00:00Z').getHours('24:00')",
                 "Error executing function 'timezone': timezone offset hours out of range [-23, 23]: 24:00",
@@ -503,12 +489,12 @@ mod tests {
             (
                 "timestamp out of range",
                 "timestamp('0000-01-00T00:00:00Z')",
-                "Error executing function 'timestamp': input is out of range",
+                "Error executing function 'timestamp': day must be in the range 1..=31 for the given month and year",
             ),
             (
                 "timestamp out of range",
                 "timestamp('9999-12-32T23:59:59.999999999Z')",
-                "Error executing function 'timestamp': input is out of range",
+                "Error executing function 'timestamp': day must be in the range 1..=31 for the given month and year",
             ),
             (
                 "timestamp from_string under range",
@@ -528,24 +514,46 @@ mod tests {
             (
                 "timestamp overflow",
                 "timestamp('9999-12-31T23:59:59Z') + duration('1s')",
-                "Overflow from binary operator 'add': Timestamp(9999-12-31T23:59:59+00:00), Duration(TimeDelta { secs: 1, nanos: 0 })",
+                "Overflow from binary operator 'add': Timestamp(9999-12-31T23:59:59Z), Duration(Duration { seconds: 1, nanos: 0 })",
             ),
             (
                 "timestamp underflow",
                 "timestamp('0001-01-01T00:00:00Z') - duration('1s')",
-                "Overflow from binary operator 'sub': Timestamp(0001-01-01T00:00:00+00:00), Duration(TimeDelta { secs: 1, nanos: 0 })",
+                "Overflow from binary operator 'sub': Timestamp(0001-01-01T00:00:00Z), Duration(Duration { seconds: 1, nanos: 0 })",
             ),
             (
                 "timestamp underflow",
                 "timestamp('0001-01-01T00:00:00Z') + duration('-1s')",
-                "Overflow from binary operator 'add': Timestamp(0001-01-01T00:00:00+00:00), Duration(TimeDelta { secs: -1, nanos: 0 })",
+                "Overflow from binary operator 'add': Timestamp(0001-01-01T00:00:00Z), Duration(Duration { seconds: -1, nanos: 0 })",
             ),
         ]
         .iter()
         .for_each(assert_error)
     }
 
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "timezone")]
+    #[test]
+    fn test_timestamp_named_zone() {
+        [
+            (
+                "timestamp getMonth tz",
+                "timestamp('2023-01-01T05:30:00Z').getMonth('America/Los_Angeles') == 11",
+            ),
+            (
+                "timestamp getMinutes tz",
+                "timestamp('2023-05-28T23:00:00Z').getMinutes('Asia/Kolkata') == 30",
+            ),
+        ]
+        .iter()
+        .for_each(assert_script);
+
+        assert_error(&(
+            "timestamp tz unknown name",
+            "timestamp('2023-05-28T00:00:00Z').getHours('Mars/Base')",
+            "Error executing function 'timezone': unknown time zone Mars/Base",
+        ));
+    }
+
     #[test]
     fn test_duration() {
         [
@@ -629,54 +637,52 @@ mod tests {
             (
                 "duration add over range",
                 "duration('200000000000s') + duration('200000000000s')",
-                "Overflow from binary operator 'add': Duration(TimeDelta { secs: 200000000000, nanos: 0 }), Duration(TimeDelta { secs: 200000000000, nanos: 0 })",
+                "Overflow from binary operator 'add': Duration(Duration { seconds: 200000000000, nanos: 0 }), Duration(Duration { seconds: 200000000000, nanos: 0 })",
             ),
             (
                 "duration add under range",
                 "duration('-200000000000s') + duration('-200000000000s')",
-                "Overflow from binary operator 'add': Duration(TimeDelta { secs: -200000000000, nanos: 0 }), Duration(TimeDelta { secs: -200000000000, nanos: 0 })",
+                "Overflow from binary operator 'add': Duration(Duration { seconds: -200000000000, nanos: 0 }), Duration(Duration { seconds: -200000000000, nanos: 0 })",
             ),
             (
                 "duration sub over range",
                 "duration('200000000000s') - duration('-200000000000s')",
-                "Overflow from binary operator 'sub': Duration(TimeDelta { secs: 200000000000, nanos: 0 }), Duration(TimeDelta { secs: -200000000000, nanos: 0 })",
+                "Overflow from binary operator 'sub': Duration(Duration { seconds: 200000000000, nanos: 0 }), Duration(Duration { seconds: -200000000000, nanos: 0 })",
             ),
             (
                 "duration sub under range",
                 "duration('-200000000000s') - duration('200000000000s')",
-                "Overflow from binary operator 'sub': Duration(TimeDelta { secs: -200000000000, nanos: 0 }), Duration(TimeDelta { secs: 200000000000, nanos: 0 })",
+                "Overflow from binary operator 'sub': Duration(Duration { seconds: -200000000000, nanos: 0 }), Duration(Duration { seconds: 200000000000, nanos: 0 })",
             ),
             (
                 "duration add nanos over range",
                 "duration('315576000000s999999999ns') + duration('1ns')",
-                "Overflow from binary operator 'add': Duration(TimeDelta { secs: 315576000000, nanos: 999999999 }), Duration(TimeDelta { secs: 0, nanos: 1 })",
+                "Overflow from binary operator 'add': Duration(Duration { seconds: 315576000000, nanos: 999999999 }), Duration(Duration { seconds: 0, nanos: 1 })",
             ),
             (
                 "duration add nanos under range",
                 "duration('-315576000000s999999999ns') + duration('-1ns')",
-                "Overflow from binary operator 'add': Duration(TimeDelta { secs: -315576000001, nanos: 1 }), Duration(TimeDelta { secs: -1, nanos: 999999999 })",
+                "Overflow from binary operator 'add': Duration(Duration { seconds: -315576000000, nanos: -999999999 }), Duration(Duration { seconds: 0, nanos: -1 })",
             ),
             (
                 "duration sub nanos over range",
                 "duration('315576000000s999999999ns') - duration('-1ns')",
-                "Overflow from binary operator 'sub': Duration(TimeDelta { secs: 315576000000, nanos: 999999999 }), Duration(TimeDelta { secs: -1, nanos: 999999999 })",
+                "Overflow from binary operator 'sub': Duration(Duration { seconds: 315576000000, nanos: 999999999 }), Duration(Duration { seconds: 0, nanos: -1 })",
             ),
             (
                 "duration sub nanos under range",
                 "duration('-315576000000s999999999ns') - duration('1ns')",
-                "Overflow from binary operator 'sub': Duration(TimeDelta { secs: -315576000001, nanos: 1 }), Duration(TimeDelta { secs: 0, nanos: 1 })",
+                "Overflow from binary operator 'sub': Duration(Duration { seconds: -315576000000, nanos: -999999999 }), Duration(Duration { seconds: 0, nanos: 1 })",
             ),
         ]
         .iter()
         .for_each(assert_error);
     }
 
-    #[cfg(feature = "chrono")]
     #[test]
     fn test_timestamp_variable() {
         let mut context = Context::default();
-        let ts: chrono::DateTime<chrono::FixedOffset> =
-            chrono::DateTime::parse_from_rfc3339("2023-05-29T00:00:00Z").unwrap();
+        let ts: crate::Timestamp = "2023-05-29T00:00:00Z".parse().unwrap();
         context
             .add_variable("ts", crate::Value::Timestamp(ts))
             .unwrap();
@@ -686,9 +692,8 @@ mod tests {
         assert_eq!(result, true.into());
     }
 
-    #[cfg(feature = "chrono")]
     #[test]
-    fn test_chrono_string() {
+    fn test_datetime_string() {
         [
             ("duration", "string(duration('1h30m')) == '5400s'"),
             (
@@ -709,7 +714,7 @@ mod tests {
             ),
             (
                 "timestamp string with a leap second",
-                "string(timestamp('1998-12-31T23:59:60.25Z')) == '1998-12-31T23:59:60.25Z'",
+                "string(timestamp('1998-12-31T23:59:60.25Z')) == '1999-01-01T00:00:00.25Z'",
             ),
         ]
         .iter()

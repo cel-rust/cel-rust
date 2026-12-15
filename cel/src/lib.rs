@@ -7,8 +7,8 @@
 //!
 //! ## Optional Features
 //!
-//! - `chrono`: Enables support for `duration` and `timestamp` types using the `chrono` crate (and `chrono-tz` for
-//!   IANA time zone arguments).
+//! - `datetime` (default): Enables `duration` and `timestamp` types, including
+//!   IANA time zone arguments, using `time` and `tzdb`.
 //! - `regex`: Enables support for regular expressions.
 //! - `json`: Enables conversion between CEL values and JSON.
 //! - `ext_encoders` (default): Enables the [`extensions::encoders`] extension library, `base64.encode`
@@ -46,10 +46,9 @@ mod resolvers;
 pub mod runtime;
 pub use runtime::{Deadline, Interrupt, RuntimeOptions};
 
-#[cfg(feature = "chrono")]
 mod duration;
-#[cfg(feature = "chrono")]
-pub use ser::{Duration, Timestamp};
+mod temporal;
+pub use temporal::{Duration, RangeError, Timestamp, TimestampParseError};
 
 pub use env::Env;
 pub use extensions::Library;

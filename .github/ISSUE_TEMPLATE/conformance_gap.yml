@@ -91,10 +91,13 @@ body:
     id: features
     attributes:
       label: Cargo features enabled
-      description: Default is `regex` + `chrono`. Feature-gated behavior (especially `parser_pratt`) can differ from the default ANTLR-based parser.
+      description: Default is `regex` + `timezone`. CEL timestamps and durations are always available; named zones require `timezone`. Feature-gated behavior (especially `parser_pratt`) can differ from the default ANTLR-based parser.
       options:
         - label: regex
+        - label: timezone
+        - label: datetime (timezone alias)
         - label: chrono
+        - label: time
         - label: json
         - label: bytes
         - label: parser_pratt (experimental hand-written parser)
