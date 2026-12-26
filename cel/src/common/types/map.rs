@@ -161,7 +161,7 @@ fn lookup<T>(key: &dyn Val, mut probe: impl FnMut(&dyn AsKeyRef) -> Option<T>) -
 
 /// Whether `map` has `key`, or the same number as the other numeric key type: the spec has map
 /// keys compare with numeric equality, so `{0: 1, 0u: 2}` repeats a key.
-pub(crate) fn has_key<V>(map: &HashMap<Key<'_>, V>, key: &Key<'_>) -> bool {
+fn has_key<V>(map: &HashMap<Key<'_>, V>, key: &Key<'_>) -> bool {
     lookup(key.inner(), |k| map.get(k)).is_some()
 }
 
@@ -298,6 +298,34 @@ impl<'v> From<HashMap<Key<'v>, Box<dyn Val + 'v>>> for DefaultMap<'v> {
     }
 }
 
+/// Calls `f` with each key of `map` in turn, along with the `map` to look it up
+/// in, until it fails.
+///
+/// # Errors
+///
+/// Fails with [`ExecutionError::UnexpectedType`] when `map` isn't an iterable and
+/// indexable map, and as `f` does.
+pub(crate) fn for_each_entry<'v>(
+    map: &(dyn Val + 'v),
+    mut f: impl FnMut(&(dyn Val + 'v), &(dyn Indexer + 'v)) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    let not_a_map = || ExecutionError::UnexpectedType {
+        got: map.get_type().name().to_owned(),
+        want: "map".to_owned(),
+    };
+    if map.get_type().kind() != types::Kind::Map {
+        return Err(not_a_map());
+    }
+    let (Some(keys), Some(indexer)) = (map.as_iterable(), map.as_indexer()) else {
+        return Err(not_a_map());
+    };
+    let mut keys = keys.iter();
+    while let Some(key) = keys.next() {
+        f(key, indexer)?;
+    }
+    Ok(())
+}
+
 /// A map under construction, inserted into in place.
 ///
 /// `MutableMap` is an internal helper used by the comprehension evaluator
@@ -334,11 +362,23 @@ impl<'v> MutableMap<'v> {
         value: CowVal<'_, 'v>,
     ) -> Result<(), ExecutionError> {
         let key = Key::try_from(key)?;
-        if has_key(&self.0, &key) {
+        self.check_absent(&key)?;
+        self.replace(key, value.into_owned());
+        Ok(())
+    }
+
+    /// Fails with [`ExecutionError::DuplicateKey`] when the map already has
+    /// `key`, as [`insert`](Self::insert) does.
+    pub(crate) fn check_absent(&self, key: &Key<'v>) -> Result<(), ExecutionError> {
+        if has_key(&self.0, key) {
             return Err(duplicate_key(key.inner()));
         }
-        self.0.insert(key, value.into_owned());
         Ok(())
+    }
+
+    /// Inserts `value` at `key`, instead of the value there is, if any.
+    pub(crate) fn replace(&mut self, key: Key<'v>, value: Box<dyn Val + 'v>) {
+        self.0.insert(key, value);
     }
 
     /// Inserts a copy of every entry of `entries`, which must be a map, each
@@ -351,21 +391,9 @@ impl<'v> MutableMap<'v> {
     /// entry whose key the map already has. The entries before it stay
     /// inserted.
     pub fn extend(&mut self, entries: &(dyn Val + 'v)) -> Result<(), ExecutionError> {
-        let not_a_map = || ExecutionError::UnexpectedType {
-            got: entries.get_type().name().to_owned(),
-            want: "map".to_owned(),
-        };
-        if entries.get_type().kind() != types::Kind::Map {
-            return Err(not_a_map());
-        }
-        let (Some(keys), Some(map)) = (entries.as_iterable(), entries.as_indexer()) else {
-            return Err(not_a_map());
-        };
-        let mut keys = keys.iter();
-        while let Some(key) = keys.next() {
-            self.insert(CowVal::Borrowed(key), map.get(key)?)?;
-        }
-        Ok(())
+        for_each_entry(entries, |key, map| {
+            self.insert(CowVal::Borrowed(key), map.get(key)?)
+        })
     }
 
     /// Converts the mutable map into an immutable [`DefaultMap`], reusing the

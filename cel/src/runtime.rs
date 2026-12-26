@@ -64,6 +64,10 @@
 //! cel-cpp's `comprehension_max_iterations`; cel-go has none, its closest
 //! option being `cel.CostLimit`. Each item documents where it differs.
 
+mod operations;
+
+pub(crate) use operations::{AccumulatedList, AccumulatedMap};
+
 use crate::common::types::{CelBytes, CelString, Kind};
 use crate::common::value::{CowVal, Val};
 use crate::ExecutionError;
@@ -516,19 +520,6 @@ impl<'a> Limits<'a> {
             Some(frame) if frame.has_interrupt() => poll_pair_if_variable(frame, lhs, rhs),
             _ => Ok(()),
         }
-    }
-
-    /// `value`, copied if it's borrowed, polling ahead of the copy unless it is
-    /// fixed-size. An owned `value` is moved, at no cost to poll for.
-    #[inline(always)]
-    pub(crate) fn into_owned<'v>(
-        self,
-        value: CowVal<'_, 'v>,
-    ) -> Result<Box<dyn Val + 'v>, ExecutionError> {
-        if value.is_borrowed() {
-            self.poll_val(&value)?;
-        }
-        Ok(value.into_owned())
     }
 
     /// Polls when evaluation is to go on past `result`, if that's an error: it
@@ -1163,6 +1154,14 @@ mod tests {
     }
 
     #[test]
+    fn copying_what_an_accumulator_starts_as_is_polled_for_once() {
+        let bound = parse_bindings("[cel.bind(x, l, x[0]), cel.bind(x, l, x[0])]");
+        assert_eq!(polls_of(|ctx| ctx.resolve(&bound)), 1 + 2);
+        let bound = parse_bindings("[cel.bind(x, i, x), cel.bind(x, i, x)]");
+        assert_eq!(polls_of(|ctx| ctx.resolve(&bound)), 1);
+    }
+
+    #[test]
     fn resolve_all_polls_for_each_result() {
         let results = |var: &str| vec![parse_bindings(var); 4];
         let lists = results("l");
@@ -1596,13 +1595,11 @@ mod tests {
         assert_eq!(take_polls(), 1);
 
         // Moving an owned variable-size value doesn't poll; copying a borrowed one does.
-        let _ = limits
-            .into_owned(CowVal::owned(CelString::from("owned")))
-            .unwrap();
+        let _ = limits.own(CowVal::owned(CelString::from("owned"))).unwrap();
         assert_eq!(take_polls(), 0);
-        let _ = limits.into_owned(borrowed_int).unwrap();
+        let _ = limits.own(borrowed_int).unwrap();
         assert_eq!(take_polls(), 0);
-        let _ = limits.into_owned(borrowed_text).unwrap();
+        let _ = limits.own(borrowed_text).unwrap();
         assert_eq!(take_polls(), 1);
 
         limits.poll_after_error::<()>(&Ok(())).unwrap();
