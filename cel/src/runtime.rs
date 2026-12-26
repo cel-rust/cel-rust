@@ -42,7 +42,7 @@
 //! cel-cpp's `comprehension_max_iterations`; cel-go has none, its closest
 //! option being `cel.CostLimit`. Each item documents where it differs.
 
-use crate::common::types::Kind;
+use crate::common::types::{CelBytes, CelString, Kind};
 use crate::common::value::{CowVal, Val};
 use crate::ExecutionError;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -443,6 +443,12 @@ impl<'a> Limits<'a> {
         Self { frame }
     }
 
+    /// A [`Poller`] for an interruptible built-in called under these limits.
+    #[inline(always)]
+    pub(crate) fn poller(self) -> Poller<'a> {
+        Poller::new(self.frame)
+    }
+
     /// Accounts for one comprehension iteration.
     #[inline(always)]
     pub(crate) fn tick(self) -> Result<(), ExecutionError> {
@@ -546,11 +552,114 @@ fn poll_pair_if_variable(
     frame.poll()
 }
 
+/// Lets one call of a built-in poll the interrupt handle while it works, for
+/// the built-ins whose work outgrows their arguments: comparing every element
+/// of a list to every other, say.
+///
+/// The built-in counts its steps, and the handle is polled every
+/// [`STEPS_PER_POLL`](Self::STEPS_PER_POLL) of them. They aren't charged to
+/// the iteration budget.
+pub(crate) struct Poller<'a> {
+    /// The frame whose handle to poll, if it has one.
+    frame: Option<&'a Frame<'a>>,
+    /// The steps taken since the handle was last polled.
+    steps: usize,
+}
+
+impl<'a> Poller<'a> {
+    /// Steps are in the order of a few nanoseconds, where reading the clock,
+    /// as a [`Deadline`] does, takes tens of them.
+    const STEPS_PER_POLL: usize = 1024;
+
+    /// How many bytes are copied or compared in about the time of one step.
+    const BYTES_PER_STEP: usize = 64;
+
+    /// A poller for a call made within `frame`, if there is one.
+    pub(crate) fn new(frame: Option<&'a Frame<'a>>) -> Self {
+        Poller {
+            frame: frame.filter(|frame| frame.has_interrupt()),
+            steps: 0,
+        }
+    }
+
+    /// Whether there is a handle to poll. Without one, a built-in is free to
+    /// do its work in one go, when that's faster than in steps.
+    pub(crate) fn has_interrupt(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    /// Accounts for `steps` more steps, each about as costly as comparing two
+    /// ints, and polls the handle if it's due.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`ExecutionError::Interrupted`] once the handle has tripped:
+    /// the built-in should return it at once.
+    #[inline]
+    pub(crate) fn advance(&mut self, steps: usize) -> Result<(), ExecutionError> {
+        let Some(frame) = self.frame else {
+            return Ok(());
+        };
+        self.steps = self.steps.saturating_add(steps);
+        if self.steps < Self::STEPS_PER_POLL {
+            return Ok(());
+        }
+        self.steps = 0;
+        frame.poll_now()
+    }
+
+    /// Whether any value in `values` equals `target`, polling the handle in
+    /// proportion to the cost of comparing `target`.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`advance`](Self::advance) does.
+    pub(crate) fn any_equal<'b, 'v: 'b>(
+        &mut self,
+        values: impl IntoIterator<Item = &'b (dyn Val + 'v)>,
+        target: &dyn Val,
+    ) -> Result<bool, ExecutionError> {
+        let steps = self.steps_to_compare(target);
+        for value in values {
+            self.advance(steps)?;
+            if target.equals(value) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The steps it takes to copy or compare `len` bytes: at least one.
+    fn steps_over(len: usize) -> usize {
+        (len / Self::BYTES_PER_STEP).saturating_add(1)
+    }
+
+    /// The most steps it takes to compare `val` to any other value: none if
+    /// there is no handle to poll, as there is no point in finding out.
+    fn steps_to_compare(&self, val: &dyn Val) -> usize {
+        if !self.has_interrupt() {
+            0
+        } else if is_fixed_size(val.get_type().kind()) {
+            1
+        } else if let Some(string) = val.downcast_ref::<CelString>() {
+            Self::steps_over(string.inner().len())
+        } else if let Some(bytes) = val.downcast_ref::<CelBytes>() {
+            Self::steps_over(bytes.inner().len())
+        } else {
+            // Finding out how much a list or a map holds takes going over it:
+            // poll ahead of each comparison instead.
+            Self::STEPS_PER_POLL
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::common::ast::{operators, CallExpr, Expr, ListExpr};
-    use crate::common::types::{CelInt, CelString};
+    use crate::common::types::{CelBool, CelDouble, CelInt, CelList, CelNull, CelUInt};
+    #[cfg(feature = "chrono")]
+    use crate::common::types::{CelDuration, CelTimestamp};
     use crate::{
         Context, Env, ExecutionError, Expression, FunctionContext, Program, ResolveResult, Value,
     };
@@ -1081,6 +1190,84 @@ mod tests {
     }
 
     #[test]
+    fn builtins_whose_work_outgrows_their_arguments_poll() {
+        // More than any of these polls outside of the built-in it calls.
+        const TRIPS_ON: u64 = 10;
+        for (src, expected) in [
+            ("list.distinct() == list", true),
+            ("sets.contains(list, list)", true),
+            ("sets.equivalent(list, list)", true),
+            ("sets.intersects(list, others)", false),
+            ("texts.distinct() == texts", true),
+            ("sets.contains(texts, texts)", true),
+            ("lists.distinct() == lists", true),
+            ("sets.contains(lists, lists)", true),
+        ] {
+            let (result, polls) = run_polled(u64::MAX, RuntimeOptions::default(), src);
+            assert_eq!(result, Ok(expected.into()), "{src}");
+            assert!(polls > TRIPS_ON, "{src}: only {polls} polls");
+            let (result, polls) = run_polled(TRIPS_ON, RuntimeOptions::default(), src);
+            assert_eq!(result, Err(ExecutionError::Interrupted), "{src}");
+            assert_eq!(polls, TRIPS_ON, "{src}");
+        }
+    }
+
+    #[test]
+    fn the_work_of_builtins_is_not_charged_to_the_budget() {
+        let options = RuntimeOptions::default().with_max_iterations(1);
+        let (result, _) = run_polled(u64::MAX, options, "list.distinct().size()");
+        assert_eq!(result, Ok(300.into()));
+    }
+
+    /// Which is what [`Poller::steps_to_compare`] counts on.
+    #[test]
+    fn a_value_of_one_size_is_compared_without_going_over_the_other() {
+        #[derive(Debug)]
+        struct Untouchable;
+
+        impl Val for Untouchable {
+            fn get_type(&self) -> &crate::common::types::Type {
+                panic!("copying a value starts by asking for its type")
+            }
+
+            fn cel_type() -> &'static crate::common::types::Type {
+                &crate::common::types::DYN_TYPE
+            }
+
+            fn equals(&self, _: &dyn Val) -> bool {
+                panic!("not the one that is asked")
+            }
+
+            fn clone_as_boxed<'v>(&self) -> Box<dyn Val + 'v>
+            where
+                Self: 'v,
+            {
+                panic!("copied")
+            }
+        }
+
+        let values: Vec<Box<dyn Val>> = vec![
+            Box::new(CelBool::from(true)),
+            Box::new(CelInt::from(1)),
+            Box::new(CelUInt::from(1)),
+            Box::new(CelDouble::from(1.0)),
+            Box::new(CelNull),
+            #[cfg(feature = "chrono")]
+            Box::new(CelDuration::from(chrono::Duration::seconds(1))),
+            #[cfg(feature = "chrono")]
+            Box::new(CelTimestamp::from(
+                chrono::DateTime::UNIX_EPOCH.fixed_offset(),
+            )),
+        ];
+        let frame = Frame::new(&RuntimeOptions::default(), Some(&|| false));
+        let poller = Poller::new(Some(&frame));
+        for value in values {
+            assert_eq!(poller.steps_to_compare(value.as_ref()), 1, "{value:?}");
+            assert!(!value.equals(&Untouchable), "{value:?}");
+        }
+    }
+
+    #[test]
     fn interrupt_set_on_a_child_scope_is_honoured() {
         let interrupt = || true;
         let root = Context::default();
@@ -1205,6 +1392,80 @@ mod tests {
         flag.store(true, Ordering::Relaxed);
         assert!(frame.observe_interrupt());
         assert_eq!(frame.finish(Ok(())), Err(ExecutionError::Interrupted));
+    }
+
+    #[test]
+    fn a_poller_polls_each_time_it_has_counted_enough_steps() {
+        let polls = AtomicU64::new(0);
+        let interrupt = || {
+            polls.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        let frame = Frame::new(&RuntimeOptions::default(), Some(&interrupt));
+        let mut poller = Poller::new(Some(&frame));
+        let mut polls_after = |steps| {
+            poller.advance(steps).unwrap();
+            polls.load(Ordering::Relaxed)
+        };
+        for polled in 0..3 {
+            for _ in 1..Poller::STEPS_PER_POLL {
+                assert_eq!(polls_after(1), polled);
+            }
+            assert_eq!(polls_after(1), polled + 1);
+        }
+        // It starts over, however many steps it was told of at once.
+        assert_eq!(polls_after(usize::MAX), 4);
+        assert_eq!(polls_after(Poller::STEPS_PER_POLL - 1), 4);
+        assert_eq!(polls_after(1), 5);
+    }
+
+    #[test]
+    fn any_equal_polls_and_stops_on_interrupt() {
+        let polls = AtomicU64::new(0);
+        let interrupt = || polls.fetch_add(1, Ordering::Relaxed) + 1 >= 2;
+        let frame = Frame::new(&RuntimeOptions::default(), Some(&interrupt));
+        let mut poller = Poller::new(Some(&frame));
+        let target = CelList::from(vec![]);
+        let items: Vec<CelInt> = (0..5).map(CelInt::from).collect();
+        assert_eq!(
+            poller.any_equal(items.iter().map(|i| i as &dyn Val), &target),
+            Err(ExecutionError::Interrupted)
+        );
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn comparing_takes_as_many_steps_as_the_value_is_large() {
+        let frame = Frame::new(&RuntimeOptions::default(), Some(&|| false));
+        let poller = Poller::new(Some(&frame));
+        let steps = |len: usize| {
+            let string = CelString::from("a".repeat(len));
+            let bytes = CelBytes::from(vec![0; len]);
+            let steps = poller.steps_to_compare(&string);
+            assert_eq!(steps, poller.steps_to_compare(&bytes));
+            steps
+        };
+        assert_eq!(poller.steps_to_compare(&CelInt::from(1)), 1);
+        assert_eq!(steps(0), 1);
+        assert_eq!(steps(Poller::BYTES_PER_STEP - 1), 1);
+        assert_eq!(steps(Poller::BYTES_PER_STEP), 2);
+        assert_eq!(steps(100 * Poller::BYTES_PER_STEP), 101);
+        assert_eq!(
+            poller.steps_to_compare(&CelList::from(vec![])),
+            Poller::STEPS_PER_POLL
+        );
+    }
+
+    #[test]
+    fn a_poller_without_a_handle_counts_no_steps() {
+        let options = RuntimeOptions::default().with_max_iterations(1);
+        let budget_only = Frame::new(&options, None);
+        for frame in [None, Some(&budget_only)] {
+            let poller = Poller::new(frame);
+            assert!(!poller.has_interrupt());
+            let string = CelString::from("a".repeat(100 * Poller::BYTES_PER_STEP));
+            assert_eq!(poller.steps_to_compare(&string), 0);
+        }
     }
 
     #[test]

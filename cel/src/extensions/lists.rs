@@ -1,11 +1,13 @@
 //! The lists extension library: member functions on `list`, `lists.range`
 //! and the `sortBy` macro, following cel-go's `ext.Lists()`.
 
-use super::{arg, iterable};
+use super::{arg, iterable, take_args};
 use crate::common::ast::{CallExpr, Expr, IdedExpr};
+use crate::common::functions::interruptible;
 use crate::common::types::{CelInt, CelList, Kind, INT_TYPE, LIST_TYPE};
 use crate::common::value::{CowVal, Val};
 use crate::parser::{map_macro_expander, Macro, MacroExprHelper, ParseError};
+use crate::runtime::Poller;
 use crate::{DeclarationError, Env, ExecutionError, Library};
 use std::cmp::Ordering;
 
@@ -90,7 +92,13 @@ impl Library for Lists {
             vec![INT_TYPE],
             flatten_depth,
         )?;
-        env.add_member_overload("distinct", "list.distinct()", LIST_TYPE, vec![], distinct)?;
+        env.add_interruptible_member_overload(
+            "distinct",
+            "list.distinct()",
+            LIST_TYPE,
+            vec![],
+            interruptible!(distinct),
+        )?;
         env.add_member_overload("reverse", "list.reverse()", LIST_TYPE, vec![], reverse)?;
         env.add_member_overload("sort", "list.sort()", LIST_TYPE, vec![], sort)?;
         env.add_member_overload(
@@ -142,14 +150,6 @@ fn sort_by_macro(
         args: vec![keys],
     }));
     Ok(Some(helper.bind(SORT_BY_INPUT, list, sorted)))
-}
-
-/// `args` as the `N` arguments of an overload.
-fn take_args<'b, 'v, const N: usize>(
-    args: Vec<CowVal<'b, 'v>>,
-) -> Result<[CowVal<'b, 'v>; N], ExecutionError> {
-    args.try_into()
-        .map_err(|args: Vec<_>| ExecutionError::invalid_argument_count(N, args.len()))
 }
 
 /// The elements of `list`: moved out of an owned `CelList`, cloned otherwise.
@@ -247,12 +247,15 @@ fn flatten_into<'v>(
 
 /// The first of each set of equal elements, in order. Equality is CEL's, so
 /// `1`, `1u` and `1.0` are one element.
-fn distinct<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
+fn distinct<'b, 'v>(
+    poller: &mut Poller<'_>,
+    args: Vec<CowVal<'b, 'v>>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
     let [list] = take_args(args)?;
     let mut items = iterable(list.as_ref())?.iter();
     let mut unique: Vec<&dyn Val> = Vec::new();
     while let Some(item) = items.next() {
-        if !unique.iter().any(|seen| item.equals(*seen)) {
+        if !poller.any_equal(unique.iter().copied(), item)? {
             unique.push(item);
         }
     }

@@ -44,6 +44,10 @@ impl FunctionDecl {
     /// `None` as well when that overload is implemented by a closure, added
     /// with [`Env::add_overload_with`](crate::Env::add_overload_with): it has
     /// no [`Function`] to return.
+    ///
+    /// Called outside of an evaluation, the function has no
+    /// [`Interrupt`](crate::Interrupt) handle to poll as it works, as `matches`
+    /// does within one.
     pub fn find_overload(
         &self,
         member_function: bool,

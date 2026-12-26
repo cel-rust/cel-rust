@@ -1449,7 +1449,7 @@ impl Value {
                         args.insert(0, target);
                         eval.limits.poll()?;
                         if let Some(op) = ctx.env().find_op(&call.func_name, true, &args) {
-                            return op.call(args);
+                            return op.call(eval.limits, args);
                         }
                         let func = match ctx.get_function(&call.func_name) {
                             Some(func) => func,
@@ -2288,7 +2288,7 @@ fn call_function<'e, 'p, 'v>(
 ) -> Result<CowVal<'e, 'v>, ExecutionError> {
     limits.poll()?;
     if let Some(op) = ctx.env().find_op(name, false, &args) {
-        return op.call(args);
+        return op.call(limits, args);
     }
     let func = match ctx.get_function(name) {
         Some(func) => func,

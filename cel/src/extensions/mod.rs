@@ -18,8 +18,9 @@ pub use network::{extension as network, Network};
 pub use sets::{extension as sets, Sets};
 pub use strings::{extension as strings, Strings};
 
+use crate::common::functions::{arg, take_args};
 use crate::common::traits::Iterable;
-use crate::common::value::{FromVal, Val};
+use crate::common::value::Val;
 use crate::{DeclarationError, Env, ExecutionError};
 
 /// A library of types, overloads and macros, added to an [`Env`] with
@@ -93,15 +94,6 @@ fn iterable<'b, 'v>(list: &'b (dyn Val + 'v)) -> Result<&'b (dyn Iterable + 'v),
         .ok_or_else(|| ExecutionError::UnexpectedType {
             got: list.get_type().name().to_owned(),
             want: "iterable".to_owned(),
-        })
-}
-
-/// `val` downcast to the `T` its overload was registered with.
-fn arg<'b, 'v, T: FromVal<'b, 'v> + Val>(val: &'b (dyn Val + 'v)) -> Result<&'b T, ExecutionError> {
-    val.downcast_ref::<T>()
-        .ok_or_else(|| ExecutionError::UnexpectedType {
-            got: val.get_type().name().to_owned(),
-            want: T::cel_type().name().to_owned(),
         })
 }
 
