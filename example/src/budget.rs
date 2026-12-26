@@ -1,4 +1,5 @@
-//! The iteration budget: a cap on how much work one evaluation may do.
+//! The iteration and allocation budgets: caps on how much work one evaluation may
+//! do, and how much memory it may take.
 //!
 //! A CEL expression comes with no bound on its own cost: `list.all(..)` does as
 //! much work as `list` is long, and comprehensions nest. When the expression
@@ -12,6 +13,8 @@
 //! functions it calls included: see the `interrupt` example to bound that too.
 //! When an evaluation goes over, it fails with
 //! [`ExecutionError::IterationBudgetExceeded`].
+//!
+//! Memory has a budget of its own, counted in bytes: see the last section.
 //!
 //! Run with `cargo run -p example --bin example-budget`.
 use cel::{Context, Env, ExecutionError, ResolveResult, RuntimeOptions};
@@ -166,4 +169,28 @@ fn main() {
         run(&env, &mut context, "list.all(x, x > 0)", 2_001),
         exceeded(2_000)
     );
+
+    // 8. The allocation budget caps memory, which iterations say little about.
+    //
+    // Each `map` below runs a single iteration, but doubles the length of the
+    // string: 40 of them would make a terabyte out of one byte. The allocation
+    // budget adds up estimates of what the evaluation allocates, whether it's
+    // freed since or not, and here ends it ahead of the `+` that would go over.
+    // Like the iteration budget, it is off by default, exceeding it is fatal, and
+    // each evaluation starts from zero.
+    let doubling = format!("['a']{}", ".map(s, s + s)".repeat(40));
+    let mut env = Env::stdlib();
+    env.set_options(
+        RuntimeOptions::default()
+            .with_max_iterations(1_000)
+            .with_max_allocated_bytes(1 << 20),
+    );
+    let env = Arc::new(env);
+    let mut context = Context::with_env(env.clone());
+    let result = run(&env, &mut context, &doubling, 0);
+    assert_eq!(
+        result,
+        Err(ExecutionError::AllocationBudgetExceeded { limit: 1 << 20 })
+    );
+    println!("allocations: 40 iterations -> {}", result.unwrap_err());
 }

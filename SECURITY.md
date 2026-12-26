@@ -28,15 +28,20 @@ vulnerabilities:
 - a panic, abort or stack overflow reachable from a CEL expression, from the values bound to it, or from displaying
   the errors it returns;
 - a way around a limit the host has set, such as the parser's `max_recursion_depth`, the iteration budget of
-  `RuntimeOptions::with_max_iterations`, or an interrupt set with `Context::set_interrupt`;
+  `RuntimeOptions::with_max_iterations`, its allocation budget, `RuntimeOptions::with_max_allocated_bytes`, or an
+  interrupt set with `Context::set_interrupt`;
 - memory unsafety of any kind.
 
 These are not, on their own, and belong in a regular issue:
 
 - an expression that runs long or uses a lot of memory when no limit is set. CEL puts no bound on what an expression
-  costs; the parser limits, the iteration budget and interrupts (such as a `Deadline`) are there to set one. The
-  iteration budget only counts comprehension iterations: only an interrupt bounds the time spent in functions. None
-  of them limits memory itself: an interrupt only bounds it by ending the evaluation;
+  costs; the parser limits, the iteration and allocation budgets, and interrupts (such as a `Deadline`) are there to
+  set one. The iteration budget only counts comprehension iterations: only an interrupt bounds the time spent in
+  functions, and only the allocation budget bounds memory;
+- an evaluation that exceeds the allocation budget in a way that the documentation of
+  `RuntimeOptions::with_max_allocated_bytes` describes: sizes are estimates, and what can't be told the size of ahead of
+  time, such as the result of one of the host's own functions, is only accounted for once it's made. Exceeding it by
+  much more than that is a way around it;
 - an evaluation that overruns an interrupt by the time it takes to go over the values at hand once, or to sort them.
   The interrupt is polled between such steps, and within the functions of this crate that take longer. With an
   interrupt check frequency of `n`, it's polled every `n` steps, and the evaluation can overrun by as many;

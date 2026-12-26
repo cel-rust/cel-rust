@@ -310,19 +310,19 @@ impl RuntimeOptions {
     /// two strings or lists, or making a list or a map, and so do the functions of
     /// [`extensions`](crate::extensions) whose result can outgrow their arguments,
     /// as they go: `join`, `replace`, `split`, `format` and `lists.range`. What it
-    /// can't tell the size of ahead of time is accounted for right after it's made, and can
-    /// exceed the budget by as much before the evaluation fails:
+    /// can't tell the size of ahead of time is accounted for right after it's made,
+    /// and can exceed the budget by as much before the evaluation fails:
     ///
-    /// - the result of any other function, or of an operator or a lookup that a type of the
-    ///   application's own implements, or a variable that a
+    /// - the result of any other function, or of an operator or a lookup that a
+    ///   type of the application's own implements, or a variable that a
     ///   [`VariableResolver`](crate::context::VariableResolver) makes;
     /// - the fields a struct type sets by default;
     /// - the copies of its operands that an error holds.
     ///
     /// Threads that share an evaluation, as a function may start, can each exceed
-    /// it so. What a function allocates but doesn't return isn't accounted for. Neither is
-    /// what a value of a type of the application's own holds, but for the size of
-    /// its Rust type.
+    /// it so. What a function allocates but doesn't return isn't accounted for.
+    /// Neither is what a value of a type of the application's own holds, but for
+    /// the size of its Rust type.
     ///
     /// # Compared with cel-go and cel-cpp
     ///

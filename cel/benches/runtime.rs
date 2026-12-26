@@ -173,12 +173,15 @@ pub fn limits_benchmark(c: &mut Criterion) {
         ("format hex", "'%x'.format([text])"),
         ("format nested", "'%s'.format([nested])"),
     ] {
-        for limit in ["none", "budget", "handle", "deadline"] {
+        for limit in ["none", "budget", "allocations", "handle", "deadline"] {
             let mut env = Env::stdlib();
             env.add_extension(cel::extensions::strings)
                 .expect("Must be unique");
             if limit == "budget" {
                 env.set_options(RuntimeOptions::default().with_max_iterations(u64::MAX));
+            }
+            if limit == "allocations" {
+                env.set_options(RuntimeOptions::default().with_max_allocated_bytes(u64::MAX));
             }
             let env = Arc::new(env);
             let program = env.compile(expr).expect("Parsing failed");

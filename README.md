@@ -63,15 +63,16 @@ Check out these other examples to learn how to use this library:
 - [Functions](./example/src/functions.rs) - Defining and using custom functions in your program.
 - [Concurrent Execution](./example/src/threads.rs) - Executing the same program concurrently.
 - [Interrupting Evaluation](./example/src/interrupt.rs) - Cancelling an evaluation from a deadline or another thread, and capping the work it may do.
-- [Iteration Budget](./example/src/budget.rs) - Capping how many comprehension iterations an evaluation may perform.
+- [Budgets](./example/src/budget.rs) - Capping how many comprehension iterations an evaluation may perform, and how
+  much memory it may allocate.
 
 ### Bounding evaluation
 
-An evaluation can be cancelled cooperatively, and bounded in how many comprehension iterations (`all`,
-`exists`, `map`, `filter`, ...) it performs. Neither can be swallowed by `||`, `&&` or optional accessors: once
-tripped, the evaluation as a whole fails. This differs from cel-go, where an interrupted comprehension is an
-ordinary error that `||` and `&&` can absorb. The `cel::runtime` docs compare both mechanisms with cel-go's and
-cel-cpp's.
+An evaluation can be cancelled cooperatively, and bounded in how many comprehension iterations (`all`, `exists`,
+`map`, `filter`, ...) it performs and how much memory it allocates. None can be swallowed by `||`, `&&` or optional
+accessors: once tripped, the evaluation as a whole fails. This differs from cel-go, where an interrupted
+comprehension is an ordinary error that `||` and `&&` can absorb. The `cel::runtime` docs compare these mechanisms
+with cel-go's and cel-cpp's.
 
 Cancellation is per evaluation, so the handle is set on the `Context`. Anything implementing
 `cel::Interrupt` works: an `AtomicBool`, a `cel::Deadline`, or any `Fn() -> bool + Send + Sync` closure. It is
@@ -92,15 +93,23 @@ context.set_interrupt(&deadline);
 assert_eq!(program.execute(&context), Err(ExecutionError::Interrupted));
 ```
 
-The iteration budget is runtime policy, so it lives on the `Env`. It is off by default, and doesn't bound the work
-of the functions an expression calls: use an interrupt for that.
+The budgets are runtime policy, so they live on the `Env`. They are off by default: **to evaluate expressions you don't
+trust, set both, and an interrupt**. The iteration budget doesn't bound the work of the functions an expression calls,
+which takes an interrupt, nor its memory: `['a'].map(s, s + s).map(s, s + s)...` doubles it with each `map`, which takes
+an allocation budget. That one goes by estimates, and only accounts for what your own functions and types return once
+they have: leave it some room. The docs of `RuntimeOptions::with_max_allocated_bytes` tell what can exceed it, and by
+how much.
 
 ```rust
 use cel::{Context, Env, RuntimeOptions};
 use std::sync::Arc;
 
 let mut env = Env::stdlib();
-env.set_options(RuntimeOptions::default().with_max_iterations(10_000));
+env.set_options(
+    RuntimeOptions::default()
+        .with_max_iterations(10_000)
+        .with_max_allocated_bytes(64 << 20), // 64 MiB
+);
 let env = Arc::new(env);
 let program = env.compile("[1, 2, 3].all(x, x > 0)").unwrap();
 let context = Context::with_env(env);
