@@ -2,6 +2,7 @@ use crate::common::ast::{operators, ComprehensionExpr, EntryExpr, Expr};
 use crate::common::traits::{self, Indexer};
 use crate::common::types::bool::Bool;
 use crate::common::types::map;
+use crate::common::types::numeric::Number;
 use crate::common::types::optional::{unwrap_optional, Unwrapped};
 use crate::common::types::*;
 use crate::common::value::{BuiltinRef, CowVal, FromVal, StaticVal, Val};
@@ -1652,8 +1653,8 @@ fn compare_values(
     lhs: &dyn Val,
     rhs: &dyn Val,
 ) -> Result<Option<Ordering>, ExecutionError> {
-    if (is_nan(lhs) && is_number(rhs)) || (is_number(lhs) && is_nan(rhs)) {
-        return Ok(None);
+    if let (Some(lhs), Some(rhs)) = (Number::of(lhs), Number::of(rhs)) {
+        return Ok(lhs.partial_cmp(rhs));
     }
     let context = ExecutionError::overload_for_values(operator, [lhs, rhs], false);
     lhs.as_comparer()
@@ -1661,18 +1662,6 @@ fn compare_values(
         .and_then(|comparer| comparer.compare(rhs))
         .map(Some)
         .map_err(|error| error.with_overload_context(context))
-}
-
-fn is_nan(value: &dyn Val) -> bool {
-    value
-        .downcast_ref::<CelDouble>()
-        .is_some_and(|double| double.is_nan())
-}
-
-fn is_number(value: &dyn Val) -> bool {
-    value.downcast_ref::<CelDouble>().is_some()
-        || value.downcast_ref::<CelInt>().is_some()
-        || value.downcast_ref::<CelUInt>().is_some()
 }
 
 fn boolean_operator_error(

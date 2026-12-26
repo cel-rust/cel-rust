@@ -84,6 +84,7 @@ pub(crate) mod int;
 pub(crate) mod list;
 pub(crate) mod map;
 pub(crate) mod null;
+pub(crate) mod numeric;
 pub(crate) mod optional;
 pub(crate) mod string;
 pub(crate) mod r#struct;

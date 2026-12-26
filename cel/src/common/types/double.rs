@@ -1,4 +1,5 @@
 use crate::common::traits::{Adder, Comparer, Divider, Multiplier, Negator, Subtractor, Zeroer};
+use crate::common::types::numeric::Number;
 use crate::common::types::{CelInt, CelString, CelUInt, Type};
 use crate::common::value::{CowVal, StaticVal, Val};
 use crate::{ExecutionError, Value};
@@ -89,9 +90,10 @@ impl Val for Double {
     }
 
     fn equals(&self, other: &dyn Val) -> bool {
-        self.compare(other)
-            .map(|r| r == Ordering::Equal)
-            .unwrap_or(false)
+        match other.downcast_ref::<Self>() {
+            Some(other) => self.0 == other.0,
+            None => Number::Double(self.0).partial_cmp_val(other) == Some(Ordering::Equal),
+        }
     }
 
     fn clone_as_boxed<'v>(&self) -> Box<dyn Val + 'v>
@@ -131,24 +133,7 @@ impl Adder for Double {
 
 impl Comparer for Double {
     fn compare(&self, rhs: &dyn Val) -> Result<Ordering, ExecutionError> {
-        if let Some(rhs) = rhs.downcast_ref::<Self>() {
-            Ok(self
-                .0
-                .partial_cmp(&rhs.0)
-                .ok_or_else(|| ExecutionError::values_not_comparable(self, rhs))?)
-        } else if let Some(rhs) = rhs.downcast_ref::<CelInt>() {
-            Ok(self
-                .0
-                .partial_cmp(&(*rhs.inner() as f64))
-                .ok_or_else(|| ExecutionError::values_not_comparable(self, rhs))?)
-        } else if let Some(rhs) = rhs.downcast_ref::<CelUInt>() {
-            Ok(self
-                .0
-                .partial_cmp(&(*rhs.inner() as f64))
-                .ok_or_else(|| ExecutionError::values_not_comparable(self, rhs))?)
-        } else {
-            Err(ExecutionError::values_not_comparable(self, rhs))
-        }
+        Number::Double(self.0).compare_val(self, rhs)
     }
 }
 
