@@ -365,6 +365,16 @@ impl Env {
         self.declare_overload(name, id, false, args.into(), Op::Interruptible(op))
     }
 
+    /// Adds a global function overload that hands its only argument straight back.
+    pub(crate) fn add_identity_overload(
+        &mut self,
+        name: &str,
+        id: &str,
+        args: impl Into<Signature>,
+    ) -> Result<(), DeclarationError> {
+        self.declare_overload(name, id, false, args.into(), Op::Identity)
+    }
+
     /// Adds an overload to `name`; for a member overload, `signature` starts
     /// with the receiver type.
     fn declare_overload(

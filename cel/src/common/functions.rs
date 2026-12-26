@@ -83,25 +83,44 @@ pub(crate) fn arg<'b, 'v, T: FromVal<'b, 'v> + Val>(
 }
 
 /// The implementation of an overload: a [`Function`], a closure, which holds
-/// what it captured, or an [`Interruptible`] built-in.
+/// what it captured, an [`Interruptible`] built-in, or the identity.
 pub(crate) enum Op {
     Function(Function),
     Closure(Box<Closure>),
     Interruptible(Interruptible),
+    /// The identity: hands its argument straight back. It keeps a borrow borrowed,
+    /// and there's nothing new to account for.
+    Identity,
 }
 
 impl Op {
-    /// Calls the overload with `args`, under the active evaluation `limits`.
+    /// Calls the overload with `args`, under the active evaluation `limits`, which
+    /// account for its result.
     #[inline]
     pub(crate) fn call<'b, 'v>(
         &self,
         limits: Limits<'_>,
         args: Vec<CowVal<'b, 'v>>,
     ) -> Result<CowVal<'b, 'v>, ExecutionError> {
+        if limits.has_allocation_budget() && !matches!(self, Op::Identity) {
+            let result = self.call_unaccounted(limits, args);
+            limits.receive(&result)?;
+            return result;
+        }
+        self.call_unaccounted(limits, args)
+    }
+
+    #[inline(always)]
+    fn call_unaccounted<'b, 'v>(
+        &self,
+        limits: Limits<'_>,
+        mut args: Vec<CowVal<'b, 'v>>,
+    ) -> Result<CowVal<'b, 'v>, ExecutionError> {
         match self {
             Op::Function(op) => op(args),
             Op::Closure(op) => op(args),
             Op::Interruptible(op) => (op.polled)(&mut limits.poller(), args),
+            Op::Identity => Ok(args.swap_remove(0)),
         }
     }
 
@@ -111,6 +130,7 @@ impl Op {
         match self {
             Op::Function(op) => Some(*op),
             Op::Interruptible(op) => Some(op.plain),
+            Op::Identity => Some(super::types::noop),
             Op::Closure(_) => None,
         }
     }

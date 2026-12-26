@@ -1031,7 +1031,7 @@ impl Value {
 
     pub fn resolve(expr: &Expression, ctx: &Context) -> ResolveResult {
         Self::with_frame(ctx, |ctx| {
-            Limits::new(ctx.frame()).to_value(&Self::resolve_val(expr, ctx)?)
+            Limits::new(ctx.frame()).to_value(Self::resolve_val(expr, ctx))
         })
     }
 
@@ -1289,28 +1289,46 @@ impl Value {
                         operators::LESS => {
                             resolve_operands!(let lhs, rhs = call.args, ctx, eval);
                             return Ok(bool(
-                                compare_values(&call.func_name, lhs.as_ref(), rhs.as_ref())?
-                                    == Some(Ordering::Less),
+                                compare_values(
+                                    eval.limits,
+                                    &call.func_name,
+                                    lhs.as_ref(),
+                                    rhs.as_ref(),
+                                )? == Some(Ordering::Less),
                             ));
                         }
                         operators::LESS_EQUALS => {
                             resolve_operands!(let lhs, rhs = call.args, ctx, eval);
                             return Ok(bool(matches!(
-                                compare_values(&call.func_name, lhs.as_ref(), rhs.as_ref())?,
+                                compare_values(
+                                    eval.limits,
+                                    &call.func_name,
+                                    lhs.as_ref(),
+                                    rhs.as_ref()
+                                )?,
                                 Some(Ordering::Less | Ordering::Equal)
                             )));
                         }
                         operators::GREATER => {
                             resolve_operands!(let lhs, rhs = call.args, ctx, eval);
                             return Ok(bool(
-                                compare_values(&call.func_name, lhs.as_ref(), rhs.as_ref())?
-                                    == Some(Ordering::Greater),
+                                compare_values(
+                                    eval.limits,
+                                    &call.func_name,
+                                    lhs.as_ref(),
+                                    rhs.as_ref(),
+                                )? == Some(Ordering::Greater),
                             ));
                         }
                         operators::GREATER_EQUALS => {
                             resolve_operands!(let lhs, rhs = call.args, ctx, eval);
                             return Ok(bool(matches!(
-                                compare_values(&call.func_name, lhs.as_ref(), rhs.as_ref())?,
+                                compare_values(
+                                    eval.limits,
+                                    &call.func_name,
+                                    lhs.as_ref(),
+                                    rhs.as_ref()
+                                )?,
                                 Some(Ordering::Greater | Ordering::Equal)
                             )));
                         }
@@ -1324,10 +1342,9 @@ impl Value {
                                 )
                             };
                             let container = rhs.as_container().ok_or_else(overload_error)?;
-                            return container
-                                .contains(lhs.as_ref())
-                                .map(bool)
-                                .map_err(|error| error.with_overload_context(overload_error()));
+                            return container.contains(lhs.as_ref()).map(bool).map_err(|error| {
+                                eval.limits.error_in_context(error, overload_error)
+                            });
                         }
                         _ => (),
                     }
@@ -1354,18 +1371,22 @@ impl Value {
                                 [val.as_ref()],
                                 false,
                             );
-                            return Ok(CowVal::Owned(
+                            let result = Ok(CowVal::Owned(
                                 val.as_negator()
                                     .ok_or_else(|| overload_error.clone())?
                                     .negate()
-                                    .map_err(|error| error.with_overload_context(overload_error))?,
+                                    .map_err(|error| {
+                                        eval.limits.error_in_context(error, || overload_error)
+                                    })?,
                             ));
+                            eval.limits.receive(&result)?;
+                            return result;
                         }
                         operators::NOT_STRICTLY_FALSE => {
                             return match try_bool(Value::resolve_in(&call.args[0], ctx, eval)) {
                                 Ok(b) => Ok(bool(b)),
                                 Err(e) if e.is_fatal() => Err(e),
-                                Err(_) => eval.limits.poll_past_error().map(|()| bool(true)),
+                                Err(e) => eval.limits.poll_past_error(&e).map(|()| bool(true)),
                             };
                         }
                         _ => (),
@@ -1420,8 +1441,11 @@ impl Value {
                 {
                     return slot;
                 }
-                ctx.resolve_ident(name)
-                    .ok_or_else(|| ExecutionError::UndeclaredReference(Arc::new(name.to_string())))
+                let result = ctx
+                    .resolve_ident(name)
+                    .ok_or_else(|| ExecutionError::UndeclaredReference(Arc::new(name.to_string())));
+                eval.limits.receive(&result)?;
+                result
             }
             Expr::Select(select) => {
                 // `has(a.b.c)` tests for `c` on `a.b`: only its operand is a name
@@ -1441,7 +1465,10 @@ impl Value {
                     let left = Value::resolve_in(select.operand.deref(), ctx, eval)?;
                     return select_field(eval.limits, left, &select.field, select.test);
                 };
-                let (mut value, fields) = ctx.resolve_qualified(&name)?;
+                let (value, fields) = ctx.resolve_qualified(&name)?;
+                let result = Ok(value);
+                eval.limits.receive(&result)?;
+                let mut value = result?;
                 for field in fields {
                     value = select_field(eval.limits, value, field, false)?;
                 }
@@ -1509,7 +1536,7 @@ impl Value {
                     match &entry.expr {
                         EntryExpr::StructField(expr) => {
                             let value = Value::resolve_in(&expr.value, ctx, eval)?;
-                            fields.field(expr.field.clone(), value)?;
+                            fields.field(&expr.field, value)?;
                         }
                         EntryExpr::MapEntry(entry) => {
                             return Err(ExecutionError::InternalError(format!(
@@ -1627,6 +1654,7 @@ fn bool<'b, 'v>(boolean: bool) -> CowVal<'b, 'v> {
 /// `NaN` meets a number, which makes all four operators `false`, as IEEE 754
 /// has it.
 fn compare_values(
+    limits: Limits<'_>,
     operator: &str,
     lhs: &dyn Val,
     rhs: &dyn Val,
@@ -1639,7 +1667,7 @@ fn compare_values(
         .ok_or_else(|| context.clone())
         .and_then(|comparer| comparer.compare(rhs))
         .map(Some)
-        .map_err(|error| error.with_overload_context(context))
+        .map_err(|error| limits.error_in_context(error, || context))
 }
 
 fn boolean_operator_error(
@@ -1717,10 +1745,12 @@ impl DeferredErrors {
     fn step<'b, 'v>(
         &mut self,
         step: Result<CowVal<'b, 'v>, ExecutionError>,
+        limits: Limits<'_>,
     ) -> Result<Option<CowVal<'b, 'v>>, ExecutionError> {
         match (step, self.fold) {
             (Err(err), _) if err.is_fatal() => Err(err),
             (Err(err), Some(_)) => {
+                limits.allocate_error(&err)?;
                 self.pending = Some(err);
                 Ok(None)
             }
@@ -1960,7 +1990,7 @@ impl<'c, 'v> Accumulator<'c, 'v> {
                 .downcast_ref::<CelList>()
                 .is_some_and(|list| list.inner().is_empty())
             {
-                return Ok(Self::List(step, limits.accumulated_list(iter)));
+                return Ok(Self::List(step, limits.accumulated_list(iter)?));
             }
         }
         if let Some(step) = InsertStep::of(comprehension) {
@@ -1968,7 +1998,7 @@ impl<'c, 'v> Accumulator<'c, 'v> {
                 .downcast_ref::<CelMap>()
                 .is_some_and(|map| map.inner().is_empty())
             {
-                return Ok(Self::Map(step, limits.accumulated_map(iter)));
+                return Ok(Self::Map(step, limits.accumulated_map(iter)?));
             }
         }
         let deferred = DeferredErrors::of(comprehension);
@@ -1997,7 +2027,7 @@ impl<'c, 'v> Accumulator<'c, 'v> {
         match self {
             Self::Generic { deferred, shadowed } => {
                 let step = Value::resolve_in(&comprehension.loop_step, scope, eval);
-                if let Some(accu) = deferred.step(step)? {
+                if let Some(accu) = deferred.step(step, eval.limits)? {
                     let accu = eval.limits.bind(accu)?;
                     match shadowed {
                         Some(shadowed) => *shadowed = accu,
@@ -2222,7 +2252,9 @@ fn call_function<'e, 'p, 'v>(
         });
     };
     let target = member.then(|| args.remove(0));
-    (func)(&mut FunctionContext::new(ftx_name, target, ctx, args))
+    let result = (func)(&mut FunctionContext::new(ftx_name, target, ctx, args));
+    limits.receive(&result)?;
+    result
 }
 
 /// Selects `field` on `left`, the already resolved operand of a select:
@@ -2307,13 +2339,16 @@ fn has_field(
     field: &CelString,
     no_fields: impl FnOnce() -> ExecutionError,
 ) -> Result<bool, ExecutionError> {
-    if let Some(is_set) = field_is_set(value, field, "_._") {
+    if let Some(is_set) = field_is_set(limits, value, field, "_._") {
         return is_set;
     }
     match limits.look_up(value.as_indexer().ok_or_else(no_fields)?, field) {
         Ok(_) => Ok(true),
-        Err(ExecutionError::NoSuchKey(_)) => Ok(false),
-        Err(error) => Err(error.with_lazy_overload_context(|| {
+        Err(error @ ExecutionError::NoSuchKey(_)) => {
+            limits.allocate_error(&error)?;
+            Ok(false)
+        }
+        Err(error) => Err(limits.error_in_context(error, || {
             ExecutionError::overload_for_values("_._", [value, field], false)
         })),
     }
@@ -2325,6 +2360,7 @@ fn has_field(
 /// matching overload reports `function` applied to the types of `value` and
 /// `field`.
 fn field_is_set(
+    limits: Limits<'_>,
     value: &dyn Val,
     field: &dyn Val,
     function: &str,
@@ -2332,7 +2368,7 @@ fn field_is_set(
     let tester = value.as_field_tester()?;
     value.as_indexer()?;
     Some(tester.is_set(field).map_err(|error| {
-        error.with_lazy_overload_context(|| {
+        limits.error_in_context(error, || {
             ExecutionError::overload_for_values(function, [value, field], false)
         })
     }))
@@ -2350,7 +2386,7 @@ fn select_optional<'b, 'v>(
     function: &str,
     missing: impl FnOnce(&dyn Val) -> ExecutionError,
 ) -> Result<CowVal<'b, 'v>, ExecutionError> {
-    match field_is_set(value.as_ref(), field, function).transpose()? {
+    match field_is_set(limits, value.as_ref(), field, function).transpose()? {
         Some(false) => Ok(CowVal::owned(CelOptional::none())),
         Some(true) => limits.optional(limits.index(value, field, function, missing)?),
         None => into_optional(limits, limits.index(value, field, function, missing)),
@@ -2367,7 +2403,8 @@ fn into_optional<'b, 'v>(
 ) -> Result<CowVal<'b, 'v>, ExecutionError> {
     match result {
         Ok(value) => limits.optional(value),
-        Err(ExecutionError::NoSuchKey(_) | ExecutionError::IndexOutOfBounds(_)) => {
+        Err(error @ (ExecutionError::NoSuchKey(_) | ExecutionError::IndexOutOfBounds(_))) => {
+            limits.allocate_error(&error)?;
             Ok(CowVal::owned(CelOptional::none()))
         }
         Err(error) => Err(error),

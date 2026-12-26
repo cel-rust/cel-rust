@@ -290,14 +290,8 @@ fn string_from_duration(this: &CelDuration) -> String<'static> {
 pub(crate) fn stdlib(env: &mut crate::Env) {
     env.add_type(crate::common::types::STRING_TYPE)
         .expect("Must be unique");
-    // Hand-written: `string(s)` is the identity and keeps the borrow.
-    env.add_overload(
-        "string",
-        "string_to_string",
-        vec![super::STRING_TYPE],
-        super::noop,
-    )
-    .expect("Must be unique id");
+    env.add_identity_overload("string", "string_to_string", vec![super::STRING_TYPE])
+        .expect("Must be unique id");
     crate::add_overload!(env, fn string_from_bool: (CelBool) -> String,
         name = "string", id = "bool_to_string")
     .expect("Must be unique id");

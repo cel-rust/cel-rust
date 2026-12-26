@@ -1,17 +1,20 @@
-//! Per-evaluation runtime state: cooperative interruption and iteration budgets.
+//! Per-evaluation runtime state: cooperative interruption, and budgets.
 //!
-//! Evaluation of a CEL expression is bounded by two independent mechanisms:
+//! Evaluation of a CEL expression is bounded by three independent mechanisms:
 //!
 //! - an [`Interrupt`] handle, set per evaluation on the [`Context`](crate::Context)
 //!   with [`Context::set_interrupt`](crate::Context::set_interrupt), that is
 //!   polled throughout the evaluation, see [below](#when-the-handle-is-polled);
 //! - an iteration budget, configured on the [`Env`](crate::Env) through
 //!   [`RuntimeOptions`], that caps the total number of comprehension iterations
-//!   performed by a single evaluation, nested comprehensions included.
+//!   performed by a single evaluation, nested comprehensions included;
+//! - an allocation budget, configured there too, that caps the memory a single
+//!   evaluation allocates for the values it makes, see [below](#memory).
 //!
-//! When either trips, evaluation aborts with
-//! [`ExecutionError::Interrupted`](crate::ExecutionError::Interrupted) or
-//! [`ExecutionError::IterationBudgetExceeded`](crate::ExecutionError::IterationBudgetExceeded).
+//! When one trips, evaluation aborts with
+//! [`ExecutionError::Interrupted`](crate::ExecutionError::Interrupted),
+//! [`ExecutionError::IterationBudgetExceeded`](crate::ExecutionError::IterationBudgetExceeded) or
+//! [`ExecutionError::AllocationBudgetExceeded`](crate::ExecutionError::AllocationBudgetExceeded).
 //! Unlike ordinary CEL errors, these are never absorbed by `||`, `&&`, or
 //! optional accessors: once tripped, the evaluation as a whole fails.
 //!
@@ -50,11 +53,19 @@
 //!
 //! # Memory
 //!
-//! Neither mechanism limits the memory an evaluation uses. An expression can
-//! double the size of a string or a list at every step, so a few dozen
-//! iterations are enough to run out of memory. An interrupt handle only helps in
-//! that it ends the evaluation: how much memory it can use until then depends on
-//! how soon that is.
+//! An expression can double the size of a string or a list at every step, so a
+//! few dozen iterations are enough to run out of memory, and a few calls to
+//! `replace` do without any. Neither the iteration budget nor an interrupt handle
+//! prevents that: how much memory an evaluation uses until it's interrupted
+//! depends on how soon that is.
+//!
+//! The allocation budget does: set one, with
+//! [`RuntimeOptions::with_max_allocated_bytes`], to evaluate expressions, or
+//! data, that you don't trust. It's checked ahead of copying a value,
+//! concatenating two or making a list or a map. What a function returns is only
+//! accounted for once it does: see there for what else can exceed the budget, and
+//! by how much. It bounds nothing but memory: use it along with an interrupt
+//! handle, not instead of one.
 //!
 //! # Compared with cel-go and cel-cpp
 //!
@@ -62,7 +73,8 @@
 //! `Program.ContextEval` takes, which is only checked while iterating
 //! comprehensions; cel-cpp has no equivalent. The iteration budget is
 //! cel-cpp's `comprehension_max_iterations`; cel-go has none, its closest
-//! option being `cel.CostLimit`. Each item documents where it differs.
+//! option being `cel.CostLimit`. Neither has an allocation budget. Each item
+//! documents where it differs.
 
 mod operations;
 
@@ -216,14 +228,16 @@ impl Interrupt for Deadline {
 #[non_exhaustive]
 pub struct RuntimeOptions {
     max_iterations: u64,
+    max_allocated_bytes: u64,
     interrupt_check_frequency: u64,
 }
 
 impl Default for RuntimeOptions {
-    /// No iteration budget, and the interrupt handle polled every time it can be.
+    /// No budget of any kind, and the interrupt handle polled every time it can be.
     fn default() -> Self {
         RuntimeOptions {
             max_iterations: 0,
+            max_allocated_bytes: 0,
             interrupt_check_frequency: 1,
         }
     }
@@ -251,6 +265,69 @@ impl RuntimeOptions {
     /// its limits don't carry over.
     pub fn with_max_iterations(mut self, max_iterations: u64) -> Self {
         self.max_iterations = max_iterations;
+        self
+    }
+
+    /// Caps the memory a single evaluation may allocate for the values it makes,
+    /// in bytes, its result included.
+    ///
+    /// Zero, the default, means unlimited.
+    ///
+    /// Each value is accounted for as it's made, whether by copying another or
+    /// anew, and stays so once it's dropped. The budget is then an upper bound
+    /// for the memory in use at any time, which may never get close to it: as
+    /// `list.all(x, x != '')` goes over a list of strings, it copies each in turn.
+    /// The values bound to the [`Context`](crate::Context) aren't accounted for,
+    /// only the copies made of them.
+    ///
+    /// ```
+    /// use cel::{Context, Env, ExecutionError, RuntimeOptions};
+    /// use std::sync::Arc;
+    ///
+    /// let mut env = Env::stdlib();
+    /// env.set_options(RuntimeOptions::default().with_max_allocated_bytes(1 << 20));
+    /// let env = Arc::new(env);
+    ///
+    /// // Each `map` doubles the length of the string: this one would be 16 GiB.
+    /// let program = env
+    ///     .compile(&format!("['0123456789abcdef']{}", ".map(s, s + s)".repeat(30)))
+    ///     .unwrap();
+    /// assert_eq!(
+    ///     program.execute(&Context::with_env(env)),
+    ///     Err(ExecutionError::AllocationBudgetExceeded { limit: 1 << 20 })
+    /// );
+    /// ```
+    ///
+    /// # Accuracy
+    ///
+    /// Sizes are estimates, which may change from one version to the next: leave
+    /// room for them. They leave out what the allocator adds, what growing a
+    /// buffer has to spare, and the interpreter's own state, whose size depends
+    /// on that of the expression. Numbers, and other values as small, only count
+    /// as elements of a list or a map.
+    ///
+    /// The interpreter checks the budget ahead of copying a value, concatenating
+    /// two strings or lists, or making a list or a map. What it can't tell the
+    /// size of ahead of time is accounted for right after it's made, and can
+    /// exceed the budget by as much before the evaluation fails:
+    ///
+    /// - the result of a function, or of an operator or a lookup that a type of the
+    ///   application's own implements, or a variable that a
+    ///   [`VariableResolver`](crate::context::VariableResolver) makes;
+    /// - the fields a struct type sets by default;
+    /// - the copies of its operands that an error holds.
+    ///
+    /// What a function allocates but doesn't return isn't accounted for. Neither is
+    /// what a value of a type of the application's own holds, but for the size of
+    /// its Rust type.
+    ///
+    /// # Compared with cel-go and cel-cpp
+    ///
+    /// Neither has an equivalent. cel-go's `cel.CostLimit` charges
+    /// concatenations by the size of their operands, along with the time that
+    /// everything else takes, which bounds memory indirectly.
+    pub fn with_max_allocated_bytes(mut self, max_allocated_bytes: u64) -> Self {
+        self.max_allocated_bytes = max_allocated_bytes;
         self
     }
 
@@ -282,6 +359,16 @@ impl RuntimeOptions {
         self.max_iterations
     }
 
+    /// The allocation budget in bytes, zero meaning unlimited.
+    pub fn max_allocated_bytes(&self) -> u64 {
+        self.max_allocated_bytes
+    }
+
+    /// Whether there is a budget of any kind to enforce.
+    pub(crate) fn has_budget(&self) -> bool {
+        self.max_iterations > 0 || self.max_allocated_bytes > 0
+    }
+
     /// How many steps run between polls of the interrupt handle, see
     /// [`with_interrupt_check_frequency`](Self::with_interrupt_check_frequency).
     pub fn interrupt_check_frequency(&self) -> u64 {
@@ -290,8 +377,9 @@ impl RuntimeOptions {
 }
 
 const ABORT_NONE: u8 = 0;
-const ABORT_BUDGET: u8 = 1;
-const ABORT_INTERRUPTED: u8 = 2;
+const ABORT_ITERATIONS: u8 = 1;
+const ABORT_ALLOCATIONS: u8 = 2;
+const ABORT_INTERRUPTED: u8 = 3;
 
 /// Per-evaluation state, created by the outermost evaluation entry point and
 /// shared by every nested scope and re-entrant call underneath it.
@@ -305,8 +393,10 @@ const ABORT_INTERRUPTED: u8 = 2;
 pub struct Frame<'a> {
     interrupt: Option<&'a dyn Interrupt>,
     max_iterations: u64,
+    max_allocated_bytes: u64,
     check_frequency: u64,
     iterations: AtomicU64,
+    allocated_bytes: AtomicU64,
     polls: AtomicU64,
     abort: AtomicU8,
 }
@@ -316,8 +406,10 @@ impl<'a> Frame<'a> {
         Frame {
             interrupt,
             max_iterations: options.max_iterations,
+            max_allocated_bytes: options.max_allocated_bytes,
             check_frequency: options.interrupt_check_frequency.max(1),
             iterations: AtomicU64::new(0),
+            allocated_bytes: AtomicU64::new(0),
             polls: AtomicU64::new(0),
             abort: AtomicU8::new(ABORT_NONE),
         }
@@ -328,6 +420,44 @@ impl<'a> Frame<'a> {
     #[inline]
     fn has_interrupt(&self) -> bool {
         self.interrupt.is_some()
+    }
+
+    /// Whether there is an allocation budget to enforce.
+    #[inline]
+    fn has_allocation_budget(&self) -> bool {
+        self.max_allocated_bytes > 0
+    }
+
+    /// Accounts for `bytes` about to be allocated, or that just were.
+    ///
+    /// Once an abort has been recorded, every subsequent call fails immediately.
+    fn allocate(&self, bytes: u64) -> Result<(), ExecutionError> {
+        if let Some(err) = self.abort_error() {
+            return Err(err);
+        }
+        let mut allocated = self.allocated_bytes.load(Ordering::Relaxed);
+        loop {
+            let total = match allocated.checked_add(bytes) {
+                Some(total) if total <= self.max_allocated_bytes => total,
+                _ => return Err(self.out_of_memory()),
+            };
+            // Threads that share the frame may be allocating too.
+            match self.allocated_bytes.compare_exchange_weak(
+                allocated,
+                total,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => allocated = actual,
+            }
+        }
+    }
+
+    /// Records that the allocation budget was exceeded.
+    fn out_of_memory(&self) -> ExecutionError {
+        self.record(ABORT_ALLOCATIONS);
+        self.abort_error().expect("abort was just recorded")
     }
 
     /// Accounts for one comprehension iteration: enforces the budget and polls
@@ -341,7 +471,7 @@ impl<'a> Frame<'a> {
         }
         let iterations = self.iterations.fetch_add(1, Ordering::Relaxed) + 1;
         if self.max_iterations > 0 && iterations > self.max_iterations {
-            self.record(ABORT_BUDGET);
+            self.record(ABORT_ITERATIONS);
             return Err(self.abort_error().expect("abort was just recorded"));
         }
         self.poll_at_frequency()
@@ -428,8 +558,11 @@ impl<'a> Frame<'a> {
     fn abort_error(&self) -> Option<ExecutionError> {
         match self.abort.load(Ordering::Relaxed) {
             ABORT_INTERRUPTED => Some(ExecutionError::Interrupted),
-            ABORT_BUDGET => Some(ExecutionError::IterationBudgetExceeded {
+            ABORT_ITERATIONS => Some(ExecutionError::IterationBudgetExceeded {
                 limit: self.max_iterations,
+            }),
+            ABORT_ALLOCATIONS => Some(ExecutionError::AllocationBudgetExceeded {
+                limit: self.max_allocated_bytes,
             }),
             _ => None,
         }
@@ -532,17 +665,33 @@ impl<'a> Limits<'a> {
     ) -> Result<(), ExecutionError> {
         match result {
             Ok(_) => Ok(()),
-            Err(_) => self.poll_past_error(),
+            Err(error) => self.poll_past_error(error),
         }
     }
 
-    /// Polls ahead of going on past an error, out of the way of evaluations
-    /// that have none.
+    /// Polls ahead of going on past `error`, and accounts for the copies it
+    /// holds, out of the way of evaluations that have none.
     #[cold]
     #[inline(never)]
-    pub(crate) fn poll_past_error(self) -> Result<(), ExecutionError> {
-        self.poll()
+    pub(crate) fn poll_past_error(self, error: &ExecutionError) -> Result<(), ExecutionError> {
+        self.poll()?;
+        self.allocate_error(error)
     }
+
+    /// Accounts for `bytes` to be allocated, only working them out if there is a
+    /// budget.
+    #[inline(always)]
+    fn allocate(self, bytes: impl FnOnce() -> u64) -> Result<(), ExecutionError> {
+        match self.frame {
+            Some(frame) if frame.has_allocation_budget() => allocate_in(frame, bytes),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[inline(never)]
+fn allocate_in(frame: &Frame<'_>, bytes: impl FnOnce() -> u64) -> Result<(), ExecutionError> {
+    frame.allocate(bytes())
 }
 
 #[inline(never)]
@@ -921,6 +1070,200 @@ mod tests {
         let ctx = budgeted(1);
         let program = Program::compile("[1, 2].all(x, x > 0)").unwrap();
         assert_eq!(ctx.resolve(program.expression()), budget_exceeded(1));
+    }
+
+    fn allocating(max_allocated_bytes: u64) -> Context<'static, 'static> {
+        let mut env = Env::stdlib();
+        env.set_options(RuntimeOptions::default().with_max_allocated_bytes(max_allocated_bytes));
+        Context::with_env(Arc::new(env))
+    }
+
+    fn allocation_exceeded(limit: u64) -> ResolveResult {
+        Err(ExecutionError::AllocationBudgetExceeded { limit })
+    }
+
+    #[test]
+    fn allocations_are_unlimited_by_default() {
+        let ctx = Context::default();
+        assert_eq!(ctx.env().options().max_allocated_bytes(), 0);
+        let doubled = format!("size(['a']{}[0])", ".map(s, s + s)".repeat(20));
+        assert_eq!(run(&ctx, &doubled), Ok((1 << 20).into()));
+    }
+
+    #[test]
+    fn allocation_budget_stops_exponential_growth() {
+        // 2^60 bytes, in 60 iterations.
+        let strings = format!("['a']{}", ".map(s, s + s)".repeat(60));
+        let lists = format!("[[1]]{}", ".map(l, l + l)".repeat(60));
+        let nested = format!("[1]{}", ".map(l, [l, l])".repeat(60));
+        for limit in [1, 1 << 10, 1 << 20] {
+            let ctx = allocating(limit);
+            for src in [&strings, &lists, &nested] {
+                assert_eq!(run(&ctx, src), allocation_exceeded(limit), "{src}");
+            }
+        }
+    }
+
+    /// The smallest allocation budget `src` evaluates within, in copies of `s`, a
+    /// string of 1 MiB. The function `make` returns one, and so does the
+    /// variables `made` and `made.elsewhere`, which are resolved anew each time.
+    fn copies_of_s(src: &str) -> u64 {
+        const MIB: u64 = 1 << 20;
+        struct Maker;
+        impl crate::context::VariableResolver for Maker {
+            fn resolve<'b>(&'b self, name: &str) -> Option<CowVal<'b, 'b>> {
+                matches!(name, "made" | "made.elsewhere")
+                    .then(|| CowVal::owned(CelString::from("a".repeat(MIB as usize))))
+            }
+        }
+        let fits = |limit: u64| {
+            let mut ctx = allocating(limit);
+            ctx.add_variable_from_value("s", "a".repeat(MIB as usize));
+            ctx.add_function("make", || "a".repeat(MIB as usize))
+                .unwrap();
+            ctx.set_variable_resolver(&Maker);
+            let expr = crate::parser::Parser::new()
+                .enable_optional_syntax(true)
+                .parse(src)
+                .unwrap();
+            match ctx.resolve(&expr) {
+                Ok(_) => true,
+                result => {
+                    assert_eq!(result, allocation_exceeded(limit), "{src}");
+                    false
+                }
+            }
+        };
+        // Everything but the copies takes much less than one.
+        (0..16)
+            .find(|copies| fits(copies * MIB + MIB / 2))
+            .unwrap_or_else(|| panic!("{src} takes more than 16 copies"))
+    }
+
+    #[test]
+    fn allocation_budget_accounts_for_every_copy() {
+        for (src, copies) in [
+            // Nothing is copied to be looked at...
+            ("size(s)", 0),
+            ("s == s && s >= s && s in {'a': 1} || true", 0),
+            ("size(dyn(s))", 0),
+            ("true ? size(s) : size(s + s)", 0),
+            // ...but is to be the result,
+            ("s", 1),
+            ("[s]", 2),
+            // to be put in a list, a map or an optional,
+            ("size([s, s, s])", 3),
+            ("size([?optional.none(), s])", 1),
+            ("size({'a': s, 'b': s})", 2),
+            ("size({s: 1})", 1),
+            ("{'a': s}.?a.hasValue()", 1),
+            ("size(optional.of(s).or(optional.none()).value()) > 0", 3),
+            // to be bound to a variable,
+            ("[s].all(x, true)", 2),
+            ("[s, s].exists(x, false)", 4),
+            ("{s: s}.all(k, true)", 3),
+            // to be concatenated,
+            ("size(s + s)", 2),
+            ("size([s] + [s])", 4),
+            ("size(b'' + bytes(s))", 2),
+            // and in an error that evaluation goes on past.
+            ("1 - s == 1 || true", 1),
+            ("1 - s == 1 || 1 - s == 1 || true", 2),
+            // `[s]`, `x`, `[x]`, and its element once more to add it.
+            ("size([s].map(x, x))", 4),
+            ("size([s].filter(x, false))", 2),
+            // What is made elsewhere counts too, each time it is.
+            ("size(make())", 1),
+            ("size([make(), make()])", 2),
+            ("size(made)", 1),
+            ("size([made, made])", 2),
+            ("size(made.elsewhere)", 1),
+            // What is handed back was accounted for already.
+            ("size(dyn(string(s + s)))", 2),
+            ("size(bytes(bytes(s)))", 1),
+        ] {
+            assert_eq!(copies_of_s(src), copies, "{src}");
+        }
+    }
+
+    #[test]
+    fn allocation_budget_is_per_evaluation() {
+        let mut ctx = allocating(1 << 10);
+        ctx.add_variable_from_value("s", "a".repeat(400));
+        for _ in 0..5 {
+            assert_eq!(run(&ctx, "size(s + s)"), Ok(800.into()));
+        }
+        assert_eq!(
+            run(&ctx, "size(s + s) + size(s + s)"),
+            allocation_exceeded(1 << 10)
+        );
+    }
+
+    #[test]
+    fn allocation_budget_is_not_absorbed() {
+        let mut ctx = allocating(1 << 10);
+        ctx.add_variable_from_value("s", "a".repeat(1 << 10));
+        for src in [
+            "size(s + s) > 0 || true",
+            "size(s + s) > 0 && false",
+            "[1].all(x, size(s + s) < 0)",
+            "[1].exists(x, size(s + s) < 0)",
+            "[s + s][?0].hasValue()",
+            "{'a': s + s}.?a.orValue('b')",
+            "optional.of(s + s).orValue('b')",
+        ] {
+            assert_eq!(
+                run_optional(&ctx, src),
+                allocation_exceeded(1 << 10),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn allocation_budget_is_shared_with_reentrant_function_calls() {
+        fn swallow(ftx: &FunctionContext) -> ResolveResult {
+            let _ = Program::compile("s + s").unwrap().execute(ftx.ptx);
+            Ok(Value::Bool(true))
+        }
+        let mut ctx = allocating(1 << 12);
+        ctx.add_function("swallow", swallow).unwrap();
+        // Copied to concatenate it, and again as the result: 4 times 400 each.
+        ctx.add_variable_from_value("s", "a".repeat(400));
+        assert_eq!(run(&ctx, "swallow() && swallow()"), Ok(true.into()));
+        assert_eq!(
+            run(&ctx, "swallow() && swallow() && swallow()"),
+            allocation_exceeded(1 << 12)
+        );
+    }
+
+    #[test]
+    fn strings_that_borrow_their_bytes_are_copied_without_them() {
+        let data = "a".repeat(1 << 20);
+        let mut ctx = allocating(1 << 10);
+        ctx.add_variable_as_val("s", Box::new(CelString::from(data.as_str())));
+        assert_eq!(run(&ctx, "size([s, s].map(x, x))"), Ok(2.into()));
+        // These make new ones out of them.
+        assert_eq!(run(&ctx, "size(s + '')"), allocation_exceeded(1 << 10));
+        assert_eq!(run(&ctx, "s"), allocation_exceeded(1 << 10));
+    }
+
+    #[test]
+    fn budgets_are_enforced_side_by_side() {
+        static INTERRUPTED: AtomicBool = AtomicBool::new(true);
+        let mut env = Env::stdlib();
+        env.set_options(
+            RuntimeOptions::default()
+                .with_max_iterations(3)
+                .with_max_allocated_bytes(1 << 10),
+        );
+        let mut ctx = Context::with_env(Arc::new(env));
+        ctx.add_variable_from_value("s", "a".repeat(1 << 10));
+        assert_eq!(run(&ctx, "[1, 2, 3, 4].all(x, true)"), budget_exceeded(3));
+        assert_eq!(run(&ctx, "size(s + s)"), allocation_exceeded(1 << 10));
+        assert_eq!(run(&ctx, "[1, 2, 3].all(x, true)"), Ok(true.into()));
+        ctx.set_interrupt(&INTERRUPTED);
+        assert_eq!(run(&ctx, "size(s + s)"), Err(ExecutionError::Interrupted));
     }
 
     #[test]
