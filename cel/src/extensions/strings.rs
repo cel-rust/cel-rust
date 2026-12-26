@@ -90,36 +90,41 @@ fn char_at(this: &CelString<'_>, idx: &CelInt) -> Result<CelString<'static>, Exe
         .into())
 }
 
-/// The code-point index of the first occurrence of `needle` in `runes`, at or
-/// after `offset`.
-fn find_runes(runes: &[char], needle: &[char], offset: usize) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(offset);
-    }
-    runes[offset..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|i| i + offset)
+/// The byte index of the code point at index `idx` of `s`, or its length when
+/// `s` is no longer than that.
+fn byte_index(s: &str, idx: usize) -> usize {
+    s.char_indices().nth(idx).map_or(s.len(), |(at, _)| at)
 }
 
-/// The code-point index of the last occurrence of `needle` in `runes` that
-/// starts at or before `offset`.
-fn rfind_runes(runes: &[char], needle: &[char], offset: usize) -> Option<usize> {
-    if needle.len() > runes.len() {
-        return None;
+/// The code-point index of the first occurrence of `needle` in `s`, at or
+/// after `offset`.
+fn find_from(s: &str, needle: &str, offset: usize) -> Option<usize> {
+    // `str::find`, as `str::rfind` below, takes a time linear in the lengths of
+    // both strings: comparing `needle` at every index takes their product.
+    let tail = &s[byte_index(s, offset)..];
+    tail.find(needle)
+        .map(|at| offset + tail[..at].chars().count())
+}
+
+/// The code-point index of the last occurrence of `needle` in `s` that starts
+/// at or before `offset`.
+fn rfind_from(s: &str, needle: &str, offset: usize) -> Option<usize> {
+    // Where an occurrence starting at `offset` would end. None ends within a
+    // code point: that's then as good as the end of the previous one.
+    let mut end = s.len().min(byte_index(s, offset) + needle.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
     }
-    let last = offset.min(runes.len() - needle.len());
-    (0..=last)
-        .rev()
-        .find(|&i| runes[i..i + needle.len()] == *needle)
+    s[..end].rfind(needle).map(|at| s[..at].chars().count())
+}
+
+/// An index as `indexOf` and `lastIndexOf` return it: -1 for `None`.
+fn index_or_minus_one(idx: Option<usize>) -> CelInt {
+    idx.map_or(-1, |idx| idx as i64).into()
 }
 
 fn index_of(this: &CelString<'_>, needle: &CelString<'_>) -> CelInt {
-    let runes: Vec<char> = this.chars().collect();
-    let needle: Vec<char> = needle.chars().collect();
-    find_runes(&runes, &needle, 0)
-        .map_or(-1, |i| i as i64)
-        .into()
+    index_or_minus_one(find_from(this, needle, 0))
 }
 
 fn index_of_offset(
@@ -128,28 +133,24 @@ fn index_of_offset(
     offset: &CelInt,
 ) -> Result<CelInt, ExecutionError> {
     let offset = *offset.inner();
-    let runes: Vec<char> = this.chars().collect();
+    let len = this.chars().count() as i64;
     if offset < 0 {
         return Err(out_of_range("indexOf", offset));
     }
     if needle.is_empty() {
-        return Ok(offset.min(runes.len() as i64).into());
+        return Ok(offset.min(len).into());
     }
-    if offset >= runes.len() as i64 {
+    if offset >= len {
         return Err(out_of_range("indexOf", offset));
     }
-    let needle: Vec<char> = needle.chars().collect();
-    Ok(find_runes(&runes, &needle, offset as usize)
-        .map_or(-1, |i| i as i64)
-        .into())
+    Ok(index_or_minus_one(find_from(this, needle, offset as usize)))
 }
 
 fn last_index_of(this: &CelString<'_>, needle: &CelString<'_>) -> CelInt {
-    let runes: Vec<char> = this.chars().collect();
-    let needle: Vec<char> = needle.chars().collect();
-    rfind_runes(&runes, &needle, runes.len())
-        .map_or(-1, |i| i as i64)
-        .into()
+    index_or_minus_one(
+        this.rfind(needle.inner())
+            .map(|at| this[..at].chars().count()),
+    )
 }
 
 fn last_index_of_offset(
@@ -158,20 +159,21 @@ fn last_index_of_offset(
     offset: &CelInt,
 ) -> Result<CelInt, ExecutionError> {
     let offset = *offset.inner();
-    let runes: Vec<char> = this.chars().collect();
+    let len = this.chars().count() as i64;
     if offset < 0 {
         return Err(out_of_range("lastIndexOf", offset));
     }
     if needle.is_empty() {
-        return Ok(offset.min(runes.len() as i64).into());
+        return Ok(offset.min(len).into());
     }
-    if offset >= runes.len() as i64 {
+    if offset >= len {
         return Err(out_of_range("lastIndexOf", offset));
     }
-    let needle: Vec<char> = needle.chars().collect();
-    Ok(rfind_runes(&runes, &needle, offset as usize)
-        .map_or(-1, |i| i as i64)
-        .into())
+    Ok(index_or_minus_one(rfind_from(
+        this,
+        needle,
+        offset as usize,
+    )))
 }
 
 fn join<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
@@ -404,6 +406,34 @@ mod tests {
         assert_eval("'abc'.indexOf('', 3)", 3);
         assert_eval("'abc'.indexOf('', 20)", 3);
         assert_error("'abc'.indexOf('', -1)", "index out of range: -1");
+    }
+
+    /// Against every index tried in turn, in code points of one to four bytes.
+    #[test]
+    fn finds_what_a_naive_search_does() {
+        let runes = |s: &str| s.chars().collect::<Vec<_>>();
+        for s in ["", "a", "aaaa", "abab", "éaé", "aéaéa", "日a日日", "😀é😀é"] {
+            for needle in [
+                "", "a", "aa", "aba", "é", "éa", "日", "日日", "é😀", "😀é", "aaaaa",
+            ] {
+                let (haystack, needle_runes) = (runes(s), runes(needle));
+                let starts: Vec<usize> = (0..=haystack.len())
+                    .filter(|&at| haystack[at..].starts_with(&needle_runes))
+                    .collect();
+                for offset in 0..=haystack.len() {
+                    assert_eq!(
+                        super::find_from(s, needle, offset),
+                        starts.iter().copied().find(|&at| at >= offset),
+                        "{needle:?} in {s:?} from {offset}"
+                    );
+                    assert_eq!(
+                        super::rfind_from(s, needle, offset),
+                        starts.iter().copied().rfind(|&at| at <= offset),
+                        "last {needle:?} in {s:?} from {offset}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
