@@ -25,6 +25,28 @@
 //!   string, a list or a map, but not a number.
 //! - Before `||` and `&&` go on past an error on their left, which may hold
 //!   copies of the values that caused it.
+//! - Within the functions this crate provides whose work outgrows their
+//!   arguments: `matches`, `distinct`, `join`, `replace`, `format` and those of
+//!   [`Sets`](crate::extensions::Sets).
+//!
+//! An evaluation can then overrun by the time one such step takes, at most
+//! about that of going over the values at hand once, or of sorting them; of
+//! compiling a regex, whose compiled size is limited unless all it takes is to
+//! search for literals; or of creating the largest list that
+//! [`Lists`](crate::extensions::Lists) lets `lists.range` create. The values at
+//! hand are those the evaluation is given, and those it makes of them, which can
+//! be much larger.
+//! A function of the application's own is one step too, unless it polls the
+//! handle itself, with
+//! [`FunctionContext::is_interrupted`](crate::FunctionContext::is_interrupted).
+//! Tripping during the very last step goes unnoticed: its result is returned.
+//! With an
+//! [interrupt check frequency](RuntimeOptions::with_interrupt_check_frequency)
+//! of `n`, an evaluation can overrun by up to `n` steps instead of one.
+//!
+//! The iteration budget is only charged for comprehension iterations. It
+//! doesn't bound the work of the functions an expression calls: an interrupt
+//! handle does.
 //!
 //! # Memory
 //!

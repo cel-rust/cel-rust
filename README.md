@@ -67,14 +67,16 @@ Check out these other examples to learn how to use this library:
 
 ### Bounding evaluation
 
-An evaluation can be cancelled cooperatively and bounded in the amount of work it does. Both are checked
-while iterating comprehensions (`all`, `exists`, `map`, `filter`, ...), and neither can be swallowed by
-`||`, `&&` or optional accessors: once tripped, the evaluation as a whole fails. This differs from cel-go,
-where an interrupted comprehension is an ordinary error that `||` and `&&` can absorb. The `cel::runtime`
-docs compare both mechanisms with cel-go's and cel-cpp's.
+An evaluation can be cancelled cooperatively, and bounded in how many comprehension iterations (`all`,
+`exists`, `map`, `filter`, ...) it performs. Neither can be swallowed by `||`, `&&` or optional accessors: once
+tripped, the evaluation as a whole fails. This differs from cel-go, where an interrupted comprehension is an
+ordinary error that `||` and `&&` can absorb. The `cel::runtime` docs compare both mechanisms with cel-go's and
+cel-cpp's.
 
 Cancellation is per evaluation, so the handle is set on the `Context`. Anything implementing
-`cel::Interrupt` works: an `AtomicBool`, a `cel::Deadline`, or any `Fn() -> bool + Send + Sync` closure.
+`cel::Interrupt` works: an `AtomicBool`, a `cel::Deadline`, or any `Fn() -> bool + Send + Sync` closure. It is
+polled throughout the evaluation: on every iteration, ahead of function calls, and within the built-in functions
+that can take long, such as `matches`.
 
 ```rust
 use cel::{Context, Deadline, Env, ExecutionError};
@@ -90,7 +92,8 @@ context.set_interrupt(&deadline);
 assert_eq!(program.execute(&context), Err(ExecutionError::Interrupted));
 ```
 
-The iteration budget is runtime policy, so it lives on the `Env`. It is off by default.
+The iteration budget is runtime policy, so it lives on the `Env`. It is off by default, and doesn't bound the work
+of the functions an expression calls: use an interrupt for that.
 
 ```rust
 use cel::{Context, Env, RuntimeOptions};

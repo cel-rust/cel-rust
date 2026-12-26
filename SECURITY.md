@@ -34,6 +34,12 @@ vulnerabilities:
 These are not, on their own, and belong in a regular issue:
 
 - an expression that runs long or uses a lot of memory when no limit is set. CEL puts no bound on what an expression
-  costs; the parser limits, the iteration budget and interrupts (such as a `Deadline`) are there to set one;
+  costs; the parser limits, the iteration budget and interrupts (such as a `Deadline`) are there to set one. The
+  iteration budget only counts comprehension iterations: only an interrupt bounds the time spent in functions. None
+  of them limits memory itself: an interrupt only bounds it by ending the evaluation;
+- an evaluation that overruns an interrupt by the time it takes to go over the values at hand once, or to sort them.
+  The interrupt is polled between such steps, and within the functions of this crate that take longer. With an
+  interrupt check frequency of `n`, it's polled every `n` steps, and the evaluation can overrun by as many;
 - a result that differs from the CEL specification: open a "Spec conformance gap" issue;
-- a bug in a function or type that the host application registers itself.
+- a bug in a function or type that the host application registers itself, or such a function running past an
+  interrupt that it doesn't poll.
