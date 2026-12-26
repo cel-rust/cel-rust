@@ -3,9 +3,8 @@
 //! Evaluation of a CEL expression is bounded by two independent mechanisms:
 //!
 //! - an [`Interrupt`] handle, set per evaluation on the [`Context`](crate::Context)
-//!   with [`Context::set_interrupt`](crate::Context::set_interrupt), that the
-//!   interpreter polls while iterating comprehensions (`all`, `exists`, `map`,
-//!   `filter`, ...);
+//!   with [`Context::set_interrupt`](crate::Context::set_interrupt), that is
+//!   polled throughout the evaluation, see [below](#when-the-handle-is-polled);
 //! - an iteration budget, configured on the [`Env`](crate::Env) through
 //!   [`RuntimeOptions`], that caps the total number of comprehension iterations
 //!   performed by a single evaluation, nested comprehensions included.
@@ -16,13 +15,35 @@
 //! Unlike ordinary CEL errors, these are never absorbed by `||`, `&&`, or
 //! optional accessors: once tripped, the evaluation as a whole fails.
 //!
+//! # When the handle is polled
+//!
+//! - As evaluation starts: nothing is evaluated once the handle has tripped.
+//! - On every iteration of a comprehension (`all`, `exists`, `map`, `filter`,
+//!   ...).
+//! - Ahead of every function call, and of every operator or literal that may
+//!   have to go over the whole of a value to compare, copy or hash it: a
+//!   string, a list or a map, but not a number.
+//! - Before `||` and `&&` go on past an error on their left, which may hold
+//!   copies of the values that caused it.
+//!
+//! # Memory
+//!
+//! Neither mechanism limits the memory an evaluation uses. An expression can
+//! double the size of a string or a list at every step, so a few dozen
+//! iterations are enough to run out of memory. An interrupt handle only helps in
+//! that it ends the evaluation: how much memory it can use until then depends on
+//! how soon that is.
+//!
 //! # Compared with cel-go and cel-cpp
 //!
 //! The interrupt handle plays the part of the `context.Context` that cel-go's
-//! `Program.ContextEval` takes; cel-cpp has no equivalent. The iteration
-//! budget is cel-cpp's `comprehension_max_iterations`; cel-go has none, its
-//! closest option being `cel.CostLimit`. Each item documents where it differs.
+//! `Program.ContextEval` takes, which is only checked while iterating
+//! comprehensions; cel-cpp has no equivalent. The iteration budget is
+//! cel-cpp's `comprehension_max_iterations`; cel-go has none, its closest
+//! option being `cel.CostLimit`. Each item documents where it differs.
 
+use crate::common::types::Kind;
+use crate::common::value::{CowVal, Val};
 use crate::ExecutionError;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -31,8 +52,9 @@ use std::time::{Duration, Instant};
 ///
 /// Implement this for whatever drives cancellation in your application: a
 /// flag flipped from another thread, a deadline, a runtime's cancellation
-/// token. The interpreter polls it while iterating comprehensions, and custom
-/// functions can poll it through
+/// token. It is polled throughout the evaluation, see
+/// [`runtime`](self#when-the-handle-is-polled), and custom functions can poll
+/// it through
 /// [`FunctionContext::is_interrupted`](crate::FunctionContext::is_interrupted).
 ///
 /// Implementations are provided for [`AtomicBool`], [`Deadline`], and any
@@ -58,6 +80,8 @@ use std::time::{Duration, Instant};
 /// `Program.ContextEval`, but only checks it in programs built with
 /// `cel.InterruptCheckFrequency(n)`, for some `n > 0`: by default, a cancelled
 /// context goes unnoticed. Here, setting a handle is what turns polling on.
+/// cel-go also only checks it while iterating comprehensions, where here
+/// function calls are interrupted too.
 ///
 /// In cel-go, an interrupted comprehension evaluates to an ordinary error
 /// value, which `||` and `&&` absorb like any other: with the context
@@ -170,7 +194,7 @@ pub struct RuntimeOptions {
 }
 
 impl Default for RuntimeOptions {
-    /// No iteration budget, and the interrupt handle polled on every iteration.
+    /// No iteration budget, and the interrupt handle polled every time it can be.
     fn default() -> Self {
         RuntimeOptions {
             max_iterations: 0,
@@ -204,18 +228,22 @@ impl RuntimeOptions {
         self
     }
 
-    /// Polls the [`Interrupt`] handle every `frequency` comprehension iterations.
+    /// Polls the [`Interrupt`] handle every `frequency` steps of the
+    /// evaluation: comprehension iterations, function calls, and the operators
+    /// and literals that [`runtime`](self#when-the-handle-is-polled) lists.
     ///
-    /// The default is one, polling on every iteration. Zero is clamped to one:
-    /// setting a frequency never disables interruption.
+    /// The default is one, polling at every step. Zero is clamped to one:
+    /// setting a frequency never disables interruption. Whatever the frequency,
+    /// the handle is polled as evaluation starts, and by the functions that
+    /// poll it as they work.
     ///
     /// # Compared with cel-go and cel-cpp
     ///
     /// This is cel-go's `cel.InterruptCheckFrequency`, except that there zero,
     /// the default, turns interruption off. Here, setting a handle is what turns
-    /// polling on, so zero is clamped instead. cel-go also polls after each
-    /// iteration's step, rather than before the iteration. In both, iterations
-    /// are counted across all the comprehensions of an evaluation.
+    /// polling on, so zero is clamped instead. cel-go only counts iterations,
+    /// and polls after each iteration's step, rather than before the iteration.
+    /// In both, the count is kept across the whole evaluation.
     ///
     /// cel-cpp has no interrupt to poll.
     pub fn with_interrupt_check_frequency(mut self, frequency: u64) -> Self {
@@ -228,7 +256,8 @@ impl RuntimeOptions {
         self.max_iterations
     }
 
-    /// How many comprehension iterations run between polls of the interrupt handle.
+    /// How many steps run between polls of the interrupt handle, see
+    /// [`with_interrupt_check_frequency`](Self::with_interrupt_check_frequency).
     pub fn interrupt_check_frequency(&self) -> u64 {
         self.interrupt_check_frequency
     }
@@ -268,12 +297,19 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// Whether there is a handle to poll: a frame may only have a budget to
+    /// enforce, which [`tick`](Self::tick) and [`finish`](Self::finish) do.
+    #[inline]
+    fn has_interrupt(&self) -> bool {
+        self.interrupt.is_some()
+    }
+
     /// Accounts for one comprehension iteration: enforces the budget and polls
     /// the interrupt handle at the configured frequency.
     ///
     /// Once an abort has been recorded, every subsequent call fails immediately.
     #[inline]
-    pub(crate) fn tick(&self) -> Result<(), ExecutionError> {
+    fn tick(&self) -> Result<(), ExecutionError> {
         if let Some(err) = self.abort_error() {
             return Err(err);
         }
@@ -282,6 +318,34 @@ impl<'a> Frame<'a> {
             self.record(ABORT_BUDGET);
             return Err(self.abort_error().expect("abort was just recorded"));
         }
+        self.poll_at_frequency()
+    }
+
+    /// Polls the interrupt handle at the configured frequency, ahead of a step
+    /// that isn't an iteration, and so isn't charged to the budget.
+    ///
+    /// Once an abort has been recorded, every subsequent call fails immediately.
+    #[inline(never)]
+    fn poll(&self) -> Result<(), ExecutionError> {
+        if let Some(err) = self.abort_error() {
+            return Err(err);
+        }
+        self.poll_at_frequency()
+    }
+
+    /// As [`poll`](Self::poll), but whatever the configured frequency.
+    pub(crate) fn poll_now(&self) -> Result<(), ExecutionError> {
+        if let Some(err) = self.abort_error() {
+            return Err(err);
+        }
+        if self.observe_interrupt() {
+            return Err(ExecutionError::Interrupted);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn poll_at_frequency(&self) -> Result<(), ExecutionError> {
         if let Some(interrupt) = self.interrupt {
             let polls = self.polls.fetch_add(1, Ordering::Relaxed) + 1;
             if polls % self.check_frequency == 0 && interrupt.is_interrupted() {
@@ -346,10 +410,151 @@ impl<'a> Frame<'a> {
     }
 }
 
+/// Whether all values of `kind` are of about the same size, so that copying or
+/// comparing any of them takes about the same time.
+fn is_fixed_size(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Boolean
+            | Kind::Int
+            | Kind::UInt
+            | Kind::Double
+            | Kind::NullType
+            | Kind::Duration
+            | Kind::Timestamp
+    )
+}
+
+/// A `Copy` handle to the active evaluation's [`Frame`], if any.
+///
+/// The interpreter resolves the frame once at evaluation entry and threads this
+/// handle down. Most evaluations have no interrupt handle, so each method
+/// inlines down to checking whether one is present and keeps the rest out of
+/// line.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Limits<'a> {
+    frame: Option<&'a Frame<'a>>,
+}
+
+impl<'a> Limits<'a> {
+    /// A handle to `frame`, if there is one.
+    #[inline(always)]
+    pub(crate) fn new(frame: Option<&'a Frame<'a>>) -> Self {
+        Self { frame }
+    }
+
+    /// Accounts for one comprehension iteration.
+    #[inline(always)]
+    pub(crate) fn tick(self) -> Result<(), ExecutionError> {
+        match self.frame {
+            Some(frame) => frame.tick(),
+            None => Ok(()),
+        }
+    }
+
+    /// Polls the interrupt handle, if there is one: called ahead of each
+    /// function call, once its arguments are evaluated.
+    #[inline(always)]
+    pub(crate) fn poll(self) -> Result<(), ExecutionError> {
+        match self.frame {
+            Some(frame) if frame.has_interrupt() => frame.poll(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Polls ahead of an operation that may take a pass over `value` to copy,
+    /// compare, or hash it, unless `value` is of a fixed-size kind.
+    #[inline(always)]
+    pub(crate) fn poll_val(self, value: &CowVal<'_, '_>) -> Result<(), ExecutionError> {
+        match self.frame {
+            Some(frame) if frame.has_interrupt() => poll_val_if_variable(frame, value),
+            _ => Ok(()),
+        }
+    }
+
+    /// Polls ahead of a binary operation that may take a pass over `lhs` or
+    /// `rhs`, unless both are of fixed-size kinds.
+    ///
+    /// To be called once both operands are evaluated: a chain of `+` evaluates
+    /// its innermost operands first, so polling any earlier would do all the
+    /// polling ahead of all the work.
+    #[inline(always)]
+    pub(crate) fn poll_pair(
+        self,
+        lhs: &CowVal<'_, '_>,
+        rhs: &CowVal<'_, '_>,
+    ) -> Result<(), ExecutionError> {
+        match self.frame {
+            Some(frame) if frame.has_interrupt() => poll_pair_if_variable(frame, lhs, rhs),
+            _ => Ok(()),
+        }
+    }
+
+    /// `value`, copied if it's borrowed, polling ahead of the copy unless it is
+    /// fixed-size. An owned `value` is moved, at no cost to poll for.
+    #[inline(always)]
+    pub(crate) fn into_owned<'v>(
+        self,
+        value: CowVal<'_, 'v>,
+    ) -> Result<Box<dyn Val + 'v>, ExecutionError> {
+        if value.is_borrowed() {
+            self.poll_val(&value)?;
+        }
+        Ok(value.into_owned())
+    }
+
+    /// Polls when evaluation is to go on past `result`, if that's an error: it
+    /// may hold copies of the operands of the operator that failed, whatever
+    /// their size, which making it took a pass over.
+    #[inline(always)]
+    pub(crate) fn poll_after_error<T>(
+        self,
+        result: &Result<T, ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        match result {
+            Ok(_) => Ok(()),
+            Err(_) => self.poll_past_error(),
+        }
+    }
+
+    /// Polls ahead of going on past an error, out of the way of evaluations
+    /// that have none.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn poll_past_error(self) -> Result<(), ExecutionError> {
+        self.poll()
+    }
+}
+
+#[inline(never)]
+fn poll_val_if_variable(frame: &Frame<'_>, value: &CowVal<'_, '_>) -> Result<(), ExecutionError> {
+    if is_fixed_size(value.get_type().kind()) {
+        return Ok(());
+    }
+    frame.poll()
+}
+
+#[inline(never)]
+fn poll_pair_if_variable(
+    frame: &Frame<'_>,
+    lhs: &CowVal<'_, '_>,
+    rhs: &CowVal<'_, '_>,
+) -> Result<(), ExecutionError> {
+    if is_fixed_size(lhs.get_type().kind()) && is_fixed_size(rhs.get_type().kind()) {
+        return Ok(());
+    }
+    frame.poll()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Context, Env, ExecutionError, FunctionContext, Program, ResolveResult, Value};
+    use crate::common::ast::{operators, CallExpr, Expr, ListExpr};
+    use crate::common::types::{CelInt, CelString};
+    use crate::{
+        Context, Env, ExecutionError, Expression, FunctionContext, Program, ResolveResult, Value,
+    };
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -611,8 +816,268 @@ mod tests {
             run(&ctx, "[1, 2].all(x, x > 0)"),
             Err(ExecutionError::Interrupted)
         );
-        // No comprehension, nothing polled: the expression completes.
-        assert_eq!(run(&ctx, "1 + 1"), Ok(2.into()));
+    }
+
+    #[test]
+    fn nothing_is_evaluated_once_interrupted() {
+        let interrupt = || true;
+        let mut ctx = Context::default();
+        ctx.set_interrupt(&interrupt);
+        for src in ["1", "1 + 1", "true || false", "undeclared"] {
+            assert_eq!(run(&ctx, src), Err(ExecutionError::Interrupted), "{src}");
+        }
+    }
+
+    /// Evaluates `src`, where `trip(x)` is `x`, and trips the interrupt handle
+    /// as it returns.
+    fn run_tripping(src: &str) -> ResolveResult {
+        tripping(|ctx| run_optional(ctx, src))
+    }
+
+    /// Runs `evaluate` in the context of [`run_tripping`].
+    fn tripping(evaluate: impl FnOnce(&Context) -> ResolveResult) -> ResolveResult {
+        let flag = Arc::new(AtomicBool::new(false));
+        let tripped = flag.clone();
+        let mut ctx = Context::default();
+        ctx.add_function("trip", move |val: Value| {
+            tripped.store(true, Ordering::Relaxed);
+            val
+        })
+        .unwrap();
+        ctx.add_variable("s", "s").unwrap();
+        ctx.add_variable("l", vec![1, 2]).unwrap();
+        ctx.add_variable("rows", vec!["s"]).unwrap();
+        ctx.add_variable("m", HashMap::from([("k", "s")])).unwrap();
+        ctx.set_interrupt(&*flag);
+        evaluate(&ctx)
+    }
+
+    /// A call to the global function `name`, for those CEL has no syntax for.
+    fn global_call(name: &str, args: Vec<Expression>) -> Expression {
+        let call = Expr::Call(CallExpr {
+            func_name: name.to_owned(),
+            target: None,
+            args,
+        });
+        Expression { id: 0, expr: call }
+    }
+
+    #[test]
+    fn polls_once_the_operands_are_evaluated() {
+        for src in [
+            "size(trip(s))",
+            "trip(s).size()",
+            "trip(s) + s",
+            "s + trip(s)",
+            "trip(l) + l",
+            "trip(s) == s",
+            "s != trip(s)",
+            "trip(s) < s",
+            "trip(s) <= s",
+            "s > trip(s)",
+            "s >= trip(s)",
+            "1 in trip(l)",
+            "trip(1) in l",
+            "[trip(s)]",
+            "{1: trip(s)}",
+            "trip(l) == 1",
+            "trip(l) != 1",
+            "trip(l) + 1",
+            "trip(l) < 1",
+            "trip(l) <= 1",
+            "trip(l) > 1",
+            "trip(l) >= 1",
+            "1 == trip(l)",
+            "1 != trip(l)",
+            "1 < trip(l)",
+            "1 <= trip(l)",
+            "1 > trip(l)",
+            "1 >= trip(l)",
+            "1 + trip(l)",
+            "{trip(s): 1}",
+            "{'s': 1}[trip(s)]",
+            "[1].map(x, trip(s))",
+            // Copied out of what is indexed, for the optional to hold.
+            "rows[?trip(0)]",
+            "trip(1) == 1 ? m.?k : optional.none()",
+        ] {
+            assert_eq!(run_tripping(src), Err(ExecutionError::Interrupted), "{src}");
+        }
+    }
+
+    /// An error may hold a copy of the operands, on either side.
+    #[test]
+    fn polls_before_going_on_past_an_error() {
+        for src in [
+            "1 - trip(l) == 1 || true",
+            "trip(l) - 1 == 1 || true",
+            "1 * trip(l) == 1 || true",
+            "l[trip(1.5)] == 1 || true",
+            "1 / trip(l) == 1 && false",
+            "[1].exists(x, 1 % trip(l) == 1 || true)",
+        ] {
+            assert_eq!(run_tripping(src), Err(ExecutionError::Interrupted), "{src}");
+        }
+        // What `all` and `exists` wrap their predicates in, which has no syntax.
+        let not_strictly_false = |src: &str| {
+            let operand = Program::compile(src).unwrap().expression().clone();
+            global_call(operators::NOT_STRICTLY_FALSE, vec![operand])
+        };
+        assert_eq!(
+            tripping(|ctx| ctx.resolve(&not_strictly_false("1 - trip(l)"))),
+            Err(ExecutionError::Interrupted)
+        );
+        assert_eq!(
+            tripping(|ctx| ctx.resolve(&not_strictly_false("trip(1) == 2"))),
+            Ok(false.into())
+        );
+        for (src, expected) in [
+            ("trip(1) == 2 || true", true),
+            ("trip(1) == 1 && false", false),
+        ] {
+            assert_eq!(run_tripping(src), Ok(expected.into()), "{src}");
+        }
+    }
+
+    /// How many times the handle is polled by `evaluate`, with `l`, a list, and
+    /// `i`, an int, to copy.
+    fn polls_of(evaluate: impl Fn(&Context) -> ResolveResult) -> u64 {
+        let mut env = Env::stdlib();
+        env.add_extension(crate::extensions::bindings).unwrap();
+        let env = Arc::new(env);
+        let polls_until = |trips_on: u64| {
+            let polls = AtomicU64::new(0);
+            let interrupt = || polls.fetch_add(1, Ordering::Relaxed) + 1 >= trips_on;
+            let mut ctx = Context::with_env(env.clone());
+            ctx.add_variable("l", vec![1; 4096]).unwrap();
+            ctx.add_variable("i", 1).unwrap();
+            ctx.set_interrupt(&interrupt);
+            let result = evaluate(&ctx);
+            (result, polls.load(Ordering::Relaxed))
+        };
+        let (result, polls) = polls_until(u64::MAX);
+        assert!(result.is_ok(), "{result:?}");
+        for trips_on in 1..=polls {
+            assert_eq!(
+                polls_until(trips_on),
+                (Err(ExecutionError::Interrupted), trips_on)
+            );
+        }
+        polls
+    }
+
+    /// `src`, parsed with the macros of the bindings extension.
+    fn parse_bindings(src: &str) -> Expression {
+        let mut env = Env::stdlib();
+        env.add_extension(crate::extensions::bindings).unwrap();
+        env.compile(src).unwrap().expression().clone()
+    }
+
+    #[test]
+    fn copying_what_a_binding_evaluates_to_is_polled_for() {
+        // As evaluation starts, then ahead of each copy of `l`.
+        let bound = parse_bindings("[cel.bind(x, 0, l)[0], cel.bind(x, 0, l)[0]]");
+        assert_eq!(polls_of(|ctx| ctx.resolve(&bound)), 1 + 2);
+        let bound = parse_bindings("[cel.bind(x, 0, i), cel.bind(x, 0, i)]");
+        assert_eq!(polls_of(|ctx| ctx.resolve(&bound)), 1);
+    }
+
+    #[test]
+    fn copying_the_slots_and_the_result_of_a_block_is_polled_for() {
+        let block = |var: &str| {
+            let slots = ["@index0", "@index1"].map(|slot| Expression {
+                id: 0,
+                expr: Expr::Ident(slot.to_owned()),
+            });
+            let [first, second] = slots;
+            let slots = Expr::List(ListExpr {
+                elements: vec![parse_bindings(var), first],
+                optional_indices: vec![],
+            });
+            global_call(
+                crate::extensions::bindings::BLOCK,
+                vec![Expression { id: 0, expr: slots }, second],
+            )
+        };
+        // As evaluation starts, for each of the slots, and for the result.
+        let copies = block("l");
+        assert_eq!(polls_of(|ctx| ctx.resolve(&copies)), 1 + 2 + 1);
+        let copies = block("i");
+        assert_eq!(polls_of(|ctx| ctx.resolve(&copies)), 1);
+    }
+
+    #[test]
+    fn resolve_all_polls_for_each_result() {
+        let results = |var: &str| vec![parse_bindings(var); 4];
+        let lists = results("l");
+        assert_eq!(polls_of(|ctx| Value::resolve_all(&lists, ctx)), 1 + 4);
+        let ints = results("i");
+        assert_eq!(polls_of(|ctx| Value::resolve_all(&ints, ctx)), 1);
+    }
+
+    #[test]
+    fn values_of_one_size_are_not_polled_for() {
+        for (src, expected) in [
+            ("trip(1) + 1", Value::Int(2)),
+            ("trip(1) == 1", true.into()),
+            ("trip(2.0) < 1.0", false.into()),
+            ("[trip(1)]", vec![1].into()),
+            ("{trip(1): 1}[1]", 1.into()),
+            ("l[trip(1)]", 2.into()),
+        ] {
+            assert_eq!(run_tripping(src), Ok(expected), "{src}");
+        }
+        assert!(run_tripping("l[?trip(0)]").is_ok());
+        // Not copied, but borrowed from what is indexed.
+        assert_eq!(run_tripping("rows[trip(0)]"), Ok("s".into()));
+    }
+
+    /// Evaluates `src` with an interrupt handle that trips on poll `trips_on`,
+    /// and returns how many times it was polled too. `list` and `others` are
+    /// 300 ints each, none in both, `s` is a string of 32 KiB, and `nested` is
+    /// that string in 40 maps, one within the other.
+    fn run_polled(trips_on: u64, options: RuntimeOptions, src: &str) -> (ResolveResult, u64) {
+        let mut env = Env::stdlib();
+        env.add_extension(crate::extensions::lists).unwrap();
+        env.add_extension(crate::extensions::sets).unwrap();
+        env.add_extension(crate::extensions::strings).unwrap();
+        env.set_options(options);
+        let env = Arc::new(env);
+        let program = env.compile(src).expect("must parse");
+        let polls = AtomicU64::new(0);
+        let interrupt = || polls.fetch_add(1, Ordering::Relaxed) + 1 >= trips_on;
+        let mut ctx = Context::with_env(env);
+        ctx.add_variable("list", (0..300).collect::<Vec<i64>>())
+            .unwrap();
+        ctx.add_variable("others", (300..600).collect::<Vec<i64>>())
+            .unwrap();
+        ctx.add_variable("s", "01".repeat(1 << 14)).unwrap();
+        ctx.add_variable("zeros", "0".repeat(300)).unwrap();
+        ctx.add_variable("digits", vec!["0"; 300]).unwrap();
+        // Few, but each takes long to compare to the others.
+        let texts: Vec<String> = (10..30)
+            .map(|i| format!("{}{i}", "0".repeat(1 << 15)))
+            .collect();
+        ctx.add_variable("texts", texts).unwrap();
+        ctx.add_variable("lists", (0..20).map(|i| vec![i]).collect::<Vec<_>>())
+            .unwrap();
+        let nested = (0..40).fold(Value::from("01".repeat(1 << 14)), |value, _| {
+            Value::from(HashMap::from([("k", value)]))
+        });
+        ctx.add_variable_from_value("nested", nested);
+        ctx.set_interrupt(&interrupt);
+        let result = program.execute(&ctx);
+        (result, polls.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn a_chain_of_operators_is_polled_at_every_link() {
+        let (result, polls) = run_polled(4, RuntimeOptions::default(), "s + s + s + s + s");
+        assert_eq!((result, polls), (Err(ExecutionError::Interrupted), 4));
+        // As evaluation starts, then ahead of each of the four `+`.
+        let (result, polls) = run_polled(u64::MAX, RuntimeOptions::default(), "s + s + s + s + s");
+        assert!(result.is_ok());
+        assert_eq!(polls, 5);
     }
 
     #[test]
@@ -627,28 +1092,24 @@ mod tests {
         );
     }
 
+    // In these, the first iteration trips the handle, for the second to observe.
+
     #[test]
     fn interrupt_is_not_absorbed_by_logical_or() {
-        let interrupt = || true;
-        let mut ctx = Context::default();
-        ctx.set_interrupt(&interrupt);
         assert_eq!(
-            run(&ctx, "[1, 2].all(x, x > 0) || true"),
+            run_tripping("[1, 2].all(x, x == 1 ? trip(true) : true) || true"),
             Err(ExecutionError::Interrupted)
         );
     }
 
     #[test]
     fn interrupt_stops_map_and_filter() {
-        let interrupt = || true;
-        let mut ctx = Context::default();
-        ctx.set_interrupt(&interrupt);
         for src in [
-            "[1, 2].map(x, x)",
-            "[1, 2].filter(x, x > 0)",
-            "[1, 2].map(x, x > 0, x)",
+            "[1, 2].map(x, x == 1 ? trip(x) : x)",
+            "[1, 2].filter(x, x == 1 ? trip(true) : true)",
+            "[1, 2].map(x, x == 1 ? trip(true) : true, x)",
         ] {
-            assert_eq!(run(&ctx, src), Err(ExecutionError::Interrupted), "{src}");
+            assert_eq!(run_tripping(src), Err(ExecutionError::Interrupted), "{src}");
         }
     }
 
@@ -665,20 +1126,30 @@ mod tests {
         ctx.set_interrupt(&interrupt);
         let list: Vec<i64> = (0..100).collect();
         ctx.add_variable("list", list).unwrap();
+        // Once as evaluation starts, then every 10 of the 100 iterations.
         assert_eq!(run(&ctx, "list.all(x, x >= 0)"), Ok(true.into()));
-        assert_eq!(polls.load(Ordering::Relaxed), 10);
+        assert_eq!(polls.swap(0, Ordering::Relaxed), 1 + 10);
+        // The 100 calls count as the 100 iterations do.
+        assert_eq!(run(&ctx, "list.all(x, int(x) >= 0)"), Ok(true.into()));
+        assert_eq!(polls.load(Ordering::Relaxed), 1 + 20);
     }
 
     #[test]
     fn function_observing_interrupt_is_sticky() {
-        fn observe(ftx: &FunctionContext) -> ResolveResult {
-            assert!(ftx.is_interrupted());
-            Ok(Value::Bool(false))
-        }
-        let interrupt = || true;
+        // The handle is only tripped while the function runs: nothing but its
+        // having observed that can fail the evaluation.
+        let flag = Arc::new(AtomicBool::new(false));
+        let tripped = flag.clone();
         let mut ctx = Context::default();
-        ctx.set_interrupt(&interrupt);
-        ctx.add_function("observe", observe).unwrap();
+        ctx.add_function("observe", move |ftx: &FunctionContext| -> ResolveResult {
+            assert!(!ftx.is_interrupted());
+            tripped.store(true, Ordering::Relaxed);
+            assert!(ftx.is_interrupted());
+            tripped.store(false, Ordering::Relaxed);
+            Ok(Value::Bool(false))
+        })
+        .unwrap();
+        ctx.set_interrupt(&*flag);
         assert_eq!(run(&ctx, "observe()"), Err(ExecutionError::Interrupted));
     }
 
@@ -723,13 +1194,17 @@ mod tests {
 
     #[test]
     fn interrupt_wins_over_budget() {
-        let interrupt = || true;
-        let mut ctx = budgeted(1);
-        ctx.set_interrupt(&interrupt);
+        let flag = AtomicBool::new(false);
+        let options = RuntimeOptions::default().with_max_iterations(1);
+        let frame = Frame::new(&options, Some(&flag));
+        assert!(frame.tick().is_ok());
         assert_eq!(
-            run(&ctx, "[1, 2].all(x, x > 0)"),
-            Err(ExecutionError::Interrupted)
+            frame.tick(),
+            Err(ExecutionError::IterationBudgetExceeded { limit: 1 })
         );
+        flag.store(true, Ordering::Relaxed);
+        assert!(frame.observe_interrupt());
+        assert_eq!(frame.finish(Ok(())), Err(ExecutionError::Interrupted));
     }
 
     #[test]
@@ -750,6 +1225,51 @@ mod tests {
             frame.finish(Ok(())),
             Err(ExecutionError::IterationBudgetExceeded { limit: 1 })
         );
+    }
+
+    #[test]
+    fn limits_skips_fixed_size_and_owned_moves() {
+        let polls = AtomicU64::new(0);
+        let interrupt = || {
+            polls.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        let frame = Frame::new(&RuntimeOptions::default(), Some(&interrupt));
+        let limits = Limits::new(Some(&frame));
+        let take_polls = || polls.swap(0, Ordering::Relaxed);
+
+        let int = CelInt::from(1);
+        let text = CelString::from("hello");
+        let borrowed_int = CowVal::Borrowed(&int as &dyn Val);
+        let borrowed_text = CowVal::Borrowed(&text as &dyn Val);
+
+        limits.poll_val(&borrowed_int).unwrap();
+        limits.poll_pair(&borrowed_int, &borrowed_int).unwrap();
+        assert_eq!(take_polls(), 0);
+
+        limits.poll_val(&borrowed_text).unwrap();
+        assert_eq!(take_polls(), 1);
+        limits.poll_pair(&borrowed_int, &borrowed_text).unwrap();
+        assert_eq!(take_polls(), 1);
+        limits.poll_pair(&borrowed_text, &borrowed_int).unwrap();
+        assert_eq!(take_polls(), 1);
+
+        // Moving an owned variable-size value doesn't poll; copying a borrowed one does.
+        let _ = limits
+            .into_owned(CowVal::owned(CelString::from("owned")))
+            .unwrap();
+        assert_eq!(take_polls(), 0);
+        let _ = limits.into_owned(borrowed_int).unwrap();
+        assert_eq!(take_polls(), 0);
+        let _ = limits.into_owned(borrowed_text).unwrap();
+        assert_eq!(take_polls(), 1);
+
+        limits.poll_after_error::<()>(&Ok(())).unwrap();
+        assert_eq!(take_polls(), 0);
+        limits
+            .poll_after_error::<()>(&Err(ExecutionError::DivisionByZero(Value::Int(1))))
+            .unwrap();
+        assert_eq!(take_polls(), 1);
     }
 
     #[test]
