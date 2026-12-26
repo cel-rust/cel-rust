@@ -573,7 +573,9 @@ mod tests {
     use crate::common::value::{CowVal, StaticVal, Val};
     use crate::footprint;
     use crate::runtime::{Frame, RuntimeOptions};
-    use crate::{Context, Env, ExecutionError, Program, ResolveResult, StructDef, Value};
+    use crate::{
+        Context, Env, ExecutionError, FunctionContext, Program, ResolveResult, StructDef, Value,
+    };
     use std::any::Any;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -774,6 +776,13 @@ mod tests {
         let program = expr.is_none().then(|| env.compile(src).unwrap());
         let mut ctx = Context::with_env(env);
         ctx.add_variable_from_value("s", "a".repeat(MIB));
+        #[allow(deprecated)]
+        ctx.add_function("fail", |ftx: &FunctionContext| -> ResolveResult {
+            Err(ExecutionError::UnsupportedMapIndex(
+                ftx.ptx.get_variable("s").unwrap().as_ref().try_into()?,
+            ))
+        })
+        .unwrap();
         ctx.add_variable_from_value("big", HashMap::from([("f", "a".repeat(MIB))]));
         ctx.add_variable_from_value("ints", (0..1000).collect::<Vec<i64>>());
         let squares = (0..1000).map(|i: i64| (i, i * i));
@@ -847,6 +856,8 @@ mod tests {
         assert_takes(1, "s < 1 || true");
         assert_takes(1, "{'a': 1}[big] == 1 || true");
         assert_takes(2, "{'a': big}[big] == 1 || true");
+        // Made by a function, even if it's one that nothing here makes anymore.
+        assert_takes(1, "fail() || true");
         // The names in it count too.
         assert_takes(1, &format!("{} || true", "k".repeat(MIB + 1)));
         // ...or not.

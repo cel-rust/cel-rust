@@ -370,7 +370,7 @@ fn split_first<'b, 'v>(
     let mut parts: Vec<Box<dyn Val + 'v>> = Vec::new();
     // Each part takes many times the memory of the code point it may hold.
     let mut add = |part: &str| {
-        poller.reserve(footprint::LIST_SLOT + (size_of::<CelString>() + part.len()) as u64)?;
+        poller.reserve(footprint::of_string_element(part.len()))?;
         parts.push(Box::new(CelString::from(part.to_owned())));
         Ok::<_, ExecutionError>(())
     };

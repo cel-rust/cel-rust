@@ -7,7 +7,7 @@
 //! nothing by itself, but for the room any element takes in a list or a map:
 //! [`LIST_SLOT`] and [`MAP_SLOT`].
 
-use crate::common::types::{CelList, CelMap, CelMapKey, CelStruct, CelType};
+use crate::common::types::{CelList, CelMap, CelMapKey, CelString, CelStruct, CelType};
 use crate::common::value::{BuiltinRef, Val};
 use crate::objects::{Key, OptionalValue};
 use crate::{ExecutionError, Value};
@@ -38,6 +38,11 @@ pub(crate) fn of_list(len: usize) -> u64 {
     LIST_SLOT
         .saturating_mul(len as u64)
         .saturating_add(size_of::<CelList>() as u64)
+}
+
+/// An element of a list that is a string of `len` bytes.
+pub(crate) fn of_string_element(len: usize) -> u64 {
+    LIST_SLOT + (size_of::<CelString>() + len) as u64
 }
 
 /// A map of `len` entries, but for what these hold.
@@ -76,10 +81,14 @@ pub(crate) fn of_sum(lhs: &dyn Val, rhs: &dyn Val) -> Option<u64> {
 }
 
 /// The copies of values that `error` holds, and of names.
+#[allow(deprecated)] // functions of the application's own may still return these
 pub(crate) fn of_error(error: &ExecutionError) -> u64 {
     match error {
         ExecutionError::UnsupportedTargetType { target: value }
         | ExecutionError::UnsupportedKeyType(value)
+        | ExecutionError::UnsupportedUnaryOperator(_, value)
+        | ExecutionError::UnsupportedMapIndex(value)
+        | ExecutionError::UnsupportedListIndex(value)
         | ExecutionError::DivisionByZero(value)
         | ExecutionError::RemainderByZero(value)
         | ExecutionError::IndexOutOfBounds(value)
@@ -100,7 +109,15 @@ pub(crate) fn of_error(error: &ExecutionError) -> u64 {
         ExecutionError::UnexpectedType { got, want } => (got.len() + want.len()) as u64,
         ExecutionError::NoSuchOverload(overload) => overload.names_len() as u64,
         ExecutionError::InternalError(message) => message.len() as u64,
-        _ => 0,
+        // Part of an expression, which isn't measured, or nothing. Every variant is
+        // listed for a new one not to go unaccounted for.
+        ExecutionError::UnsupportedFunctionCallIdentifierType(_)
+        | ExecutionError::UnsupportedFieldsConstruction(_)
+        | ExecutionError::InvalidArgumentCount { .. }
+        | ExecutionError::MissingArgumentOrTarget
+        | ExecutionError::Interrupted
+        | ExecutionError::IterationBudgetExceeded { .. }
+        | ExecutionError::AllocationBudgetExceeded { .. } => 0,
     }
 }
 
