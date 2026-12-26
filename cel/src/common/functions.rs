@@ -36,6 +36,14 @@ pub(crate) type Closure = dyn for<'b, 'v> Fn(Vec<CowVal<'b, 'v>>) -> Result<CowV
     + std::panic::UnwindSafe
     + std::panic::RefUnwindSafe;
 
+/// A [`Closure`] whose result can outgrow its arguments: it checks the allocation
+/// budget ahead of making it.
+pub(crate) type LimitedClosure = dyn for<'b, 'v> Fn(&mut Poller<'_>, Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError>
+    + Send
+    + Sync
+    + std::panic::UnwindSafe
+    + std::panic::RefUnwindSafe;
+
 /// A built-in implementing an overload, whose work outgrows its arguments: it
 /// polls the interrupt handle as it goes. Made with [`interruptible!`].
 #[derive(Clone, Copy)]
@@ -87,6 +95,7 @@ pub(crate) fn arg<'b, 'v, T: FromVal<'b, 'v> + Val>(
 pub(crate) enum Op {
     Function(Function),
     Closure(Box<Closure>),
+    LimitedClosure(Box<LimitedClosure>),
     Interruptible(Interruptible),
     /// The identity: hands its argument straight back. It keeps a borrow borrowed,
     /// and there's nothing new to account for.
@@ -103,23 +112,25 @@ impl Op {
         args: Vec<CowVal<'b, 'v>>,
     ) -> Result<CowVal<'b, 'v>, ExecutionError> {
         if limits.has_allocation_budget() && !matches!(self, Op::Identity) {
-            let result = self.call_unaccounted(limits, args);
-            limits.receive(&result)?;
+            let mut poller = limits.poller();
+            let result = self.call_unaccounted(&mut poller, args);
+            poller.settle(&result)?;
             return result;
         }
-        self.call_unaccounted(limits, args)
+        self.call_unaccounted(&mut limits.poller(), args)
     }
 
     #[inline(always)]
     fn call_unaccounted<'b, 'v>(
         &self,
-        limits: Limits<'_>,
+        poller: &mut Poller<'_>,
         mut args: Vec<CowVal<'b, 'v>>,
     ) -> Result<CowVal<'b, 'v>, ExecutionError> {
         match self {
             Op::Function(op) => op(args),
             Op::Closure(op) => op(args),
-            Op::Interruptible(op) => (op.polled)(&mut limits.poller(), args),
+            Op::LimitedClosure(op) => op(poller, args),
+            Op::Interruptible(op) => (op.polled)(poller, args),
             Op::Identity => Ok(args.swap_remove(0)),
         }
     }
@@ -131,7 +142,7 @@ impl Op {
             Op::Function(op) => Some(*op),
             Op::Interruptible(op) => Some(op.plain),
             Op::Identity => Some(super::types::noop),
-            Op::Closure(_) => None,
+            Op::Closure(_) | Op::LimitedClosure(_) => None,
         }
     }
 }

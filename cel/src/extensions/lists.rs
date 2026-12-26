@@ -8,7 +8,7 @@ use crate::common::types::{CelInt, CelList, Kind, INT_TYPE, LIST_TYPE};
 use crate::common::value::{CowVal, Val};
 use crate::parser::{map_macro_expander, Macro, MacroExprHelper, ParseError};
 use crate::runtime::Poller;
-use crate::{DeclarationError, Env, ExecutionError, Library};
+use crate::{footprint, DeclarationError, Env, ExecutionError, Library};
 use std::cmp::Ordering;
 
 /// The most elements `lists.range` creates by default, as in cel-go.
@@ -110,14 +110,14 @@ impl Library for Lists {
         )?;
         // A closure, as it holds the setting: the macro registers a plain `fn`.
         let max = self.max_range_size;
-        env.add_overload_with(
+        env.add_limited_overload_with(
             "lists.range",
             "lists.range(int)",
             vec![INT_TYPE],
-            move |args| {
+            Box::new(move |poller, args| {
                 let [n] = take_args(args)?;
-                Ok(CowVal::owned(range(arg(n.as_ref())?, max)?))
-            },
+                Ok(CowVal::owned(range(poller, arg(n.as_ref())?, max)?))
+            }),
         )?;
         env.add_macro(Macro::receiver("sortBy", 2, sort_by_macro))?;
         Ok(())
@@ -354,7 +354,11 @@ fn compare(a: &dyn Val, b: &dyn Val, function: &str) -> Result<Ordering, Executi
 }
 
 /// The ints from `0` up to, but excluding, `n`: `max` of them at most.
-fn range(n: &CelInt, max: usize) -> Result<CelList<'static>, ExecutionError> {
+fn range(
+    poller: &mut Poller<'_>,
+    n: &CelInt,
+    max: usize,
+) -> Result<CelList<'static>, ExecutionError> {
     let n = *n.inner();
     if n < 0 {
         return Err(ExecutionError::function_error(
@@ -368,6 +372,7 @@ fn range(n: &CelInt, max: usize) -> Result<CelList<'static>, ExecutionError> {
             format!("size {n} exceeds maximum allowed ({max})"),
         ));
     }
+    poller.reserve(footprint::of_list(n as usize))?;
     Ok((0..n)
         .map(|i| Box::new(CelInt::from(i)) as Box<dyn Val>)
         .collect::<Vec<_>>()

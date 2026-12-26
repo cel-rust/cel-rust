@@ -8,9 +8,11 @@ mod format;
 mod output;
 
 use super::{arg, iterable, take_args};
+use crate::common::decls::Signature;
 use crate::common::functions::interruptible;
 use crate::common::types::{CelInt, CelList, CelString, INT_TYPE, LIST_TYPE, STRING_TYPE};
 use crate::common::value::{CowVal, Val};
+use crate::footprint;
 use crate::runtime::Poller;
 use crate::{DeclarationError, Env, ExecutionError, Library};
 use output::Output;
@@ -73,9 +75,20 @@ impl Library for Strings {
             vec![STRING_TYPE, STRING_TYPE, INT_TYPE],
             interruptible!(replace_n),
         )?;
-        crate::add_member_overload!(env, fn split: (CelString, CelString) -> CelList)?;
-        crate::add_member_overload!(env, fn split_n: (CelString, CelString, CelInt) -> CelList,
-            name = "split")?;
+        env.add_interruptible_member_overload(
+            "split",
+            "string.split(string)",
+            STRING_TYPE,
+            Signature::new(vec![STRING_TYPE]).returns(LIST_TYPE),
+            interruptible!(split),
+        )?;
+        env.add_interruptible_member_overload(
+            "split",
+            "string.split(string,int)",
+            STRING_TYPE,
+            Signature::new(vec![STRING_TYPE, INT_TYPE]).returns(LIST_TYPE),
+            interruptible!(split_n),
+        )?;
         crate::add_member_overload!(env, fn substring: (CelString, CelInt) -> Result<CelString>)?;
         crate::add_member_overload!(env, fn substring_range: (CelString, CelInt, CelInt) -> Result<CelString>,
             name = "substring")?;
@@ -229,7 +242,7 @@ fn join_with<'b, 'v>(
     while let Some(item) = items.next() {
         parts.push(arg::<CelString>(item)?.inner());
     }
-    if !poller.has_interrupt() {
+    if poller.is_unlimited() {
         return Ok(CowVal::owned(CelString::from(parts.join(sep))));
     }
     let Some((first, rest)) = parts.split_first() else {
@@ -301,8 +314,10 @@ fn replace_first<'b, 'v>(
     n: Option<usize>,
 ) -> Result<CowVal<'b, 'v>, ExecutionError> {
     let (from, to) = (from.inner(), to.inner());
-    let replaced = if !poller.has_interrupt() || to.len() <= from.len() {
-        // There's no need to step through a result that can't outgrow `this`.
+    let can_outgrow = to.len() > from.len();
+    let replaced = if poller.is_unlimited() || !can_outgrow && !poller.has_allocation_budget() {
+        // There's no need to step through a result that can't outgrow `this`, but
+        // it may still be more than there's room for.
         match n {
             Some(n) => this.replacen(from, to, n),
             None => this.replace(from, to),
@@ -321,45 +336,62 @@ fn replace_first<'b, 'v>(
     Ok(CowVal::owned(CelString::from(replaced)))
 }
 
-fn split(this: &CelString<'_>, sep: &CelString<'_>) -> CelList<'static> {
-    split_n(this, sep, &CelInt::from(-1))
+fn split<'b, 'v>(
+    poller: &mut Poller<'_>,
+    args: Vec<CowVal<'b, 'v>>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let [this, sep] = take_args(args)?;
+    split_first(poller, arg(this.as_ref())?, arg(sep.as_ref())?, None)
+}
+
+/// Splits into at most `n` parts, or into all of them when `n` is negative.
+fn split_n<'b, 'v>(
+    poller: &mut Poller<'_>,
+    args: Vec<CowVal<'b, 'v>>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let [this, sep, n] = take_args(args)?;
+    split_first(
+        poller,
+        arg(this.as_ref())?,
+        arg(sep.as_ref())?,
+        usize::try_from(*arg::<CelInt>(n.as_ref())?.inner()).ok(),
+    )
 }
 
 /// Splits into at most `n` parts, the last holding the unsplit remainder: none
-/// when `n` is zero, all of them when it is negative. An empty separator splits
+/// when `n` is zero, all of them when it is `None`. An empty separator splits
 /// between code points.
-fn split_n(this: &CelString<'_>, sep: &CelString<'_>, n: &CelInt) -> CelList<'static> {
-    let n = *n.inner();
-    let parts: Vec<&str> = match (usize::try_from(n), sep.is_empty()) {
-        (Ok(0), _) => Vec::new(),
-        (Ok(n), true) => {
-            let mut parts: Vec<&str> = Vec::new();
-            let mut rest: &str = this;
-            while let Some(c) = rest.chars().next() {
-                if parts.len() + 1 == n {
-                    break;
-                }
-                let (head, tail) = rest.split_at(c.len_utf8());
-                parts.push(head);
-                rest = tail;
-            }
-            if !rest.is_empty() {
-                parts.push(rest);
-            }
-            parts
-        }
-        (Ok(n), false) => this.splitn(n, sep.inner()).collect(),
-        (Err(_), true) => this
-            .char_indices()
-            .map(|(i, c)| &this[i..i + c.len_utf8()])
-            .collect(),
-        (Err(_), false) => this.split(sep.inner()).collect(),
+fn split_first<'b, 'v>(
+    poller: &mut Poller<'_>,
+    this: &CelString<'_>,
+    sep: &CelString<'_>,
+    n: Option<usize>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let mut parts: Vec<Box<dyn Val + 'v>> = Vec::new();
+    // Each part takes many times the memory of the code point it may hold.
+    let mut add = |part: &str| {
+        poller.reserve(footprint::LIST_SLOT + (size_of::<CelString>() + part.len()) as u64)?;
+        parts.push(Box::new(CelString::from(part.to_owned())));
+        Ok::<_, ExecutionError>(())
     };
-    parts
-        .into_iter()
-        .map(|s| Box::new(CelString::from(s.to_owned())) as Box<dyn Val>)
-        .collect::<Vec<_>>()
-        .into()
+    match (n, sep.is_empty()) {
+        (Some(0), _) => {}
+        (Some(n), true) => {
+            let mut chars = this.chars();
+            for c in chars.by_ref().take(n - 1) {
+                add(c.encode_utf8(&mut [0; 4]))?;
+            }
+            if !chars.as_str().is_empty() {
+                add(chars.as_str())?;
+            }
+        }
+        (Some(n), false) => this.splitn(n, sep.inner()).try_for_each(add)?,
+        (None, true) => this
+            .chars()
+            .try_for_each(|c| add(c.encode_utf8(&mut [0; 4])))?,
+        (None, false) => this.split(sep.inner()).try_for_each(add)?,
+    }
+    Ok(CowVal::owned(CelList::from(parts)))
 }
 
 fn substring(this: &CelString<'_>, start: &CelInt) -> Result<CelString<'static>, ExecutionError> {

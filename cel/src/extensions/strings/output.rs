@@ -8,7 +8,8 @@ use std::fmt::{self, Write as _};
 /// The result of a built-in that may outgrow its arguments, put together piece
 /// by piece.
 ///
-/// It polls the interrupt handle on the way, and running out of memory for
+/// It polls the interrupt handle on the way, and fails as soon as the allocation
+/// budget has no room for what is put together so far. Running out of memory for
 /// the buffer is a [`ExecutionError::FunctionError`] rather than aborting the
 /// process. That's only so for the buffer itself: what a built-in allocates to
 /// work out the parts, and the copy that makes a [`Value`](crate::Value) of
@@ -18,6 +19,9 @@ pub(super) struct Output<'p, 'f> {
     /// The name of the built-in, for errors to tell.
     function: &'static str,
     text: String,
+    /// The length, in bytes, that the allocation budget is known to have room
+    /// for: any, if there is none.
+    reserved: usize,
 }
 
 impl<'p, 'f> Output<'p, 'f> {
@@ -28,10 +32,12 @@ impl<'p, 'f> Output<'p, 'f> {
         len: usize,
     ) -> Result<Self, ExecutionError> {
         let mut output = Self {
+            reserved: Self::nothing_reserved(poller),
             poller,
             function,
             text: String::new(),
         };
+        output.budget_for(len)?;
         output.try_reserve(len)?;
         Ok(output)
     }
@@ -39,6 +45,7 @@ impl<'p, 'f> Output<'p, 'f> {
     /// Ensures there is room for at least `additional` more bytes, polling if
     /// growing would copy the existing buffer.
     pub(super) fn reserve(&mut self, additional: usize) -> Result<(), ExecutionError> {
+        self.budget_for(additional)?;
         if additional > self.text.capacity() - self.text.len() {
             self.grow(additional)?;
         }
@@ -48,6 +55,7 @@ impl<'p, 'f> Output<'p, 'f> {
     /// Appends `part`, polling for both any buffer growth and the copy itself.
     #[inline]
     pub(super) fn push(&mut self, part: &str) -> Result<(), ExecutionError> {
+        self.budget_for(part.len())?;
         if part.len() > self.text.capacity() - self.text.len() {
             self.grow(part.len())?;
         }
@@ -92,15 +100,40 @@ impl<'p, 'f> Output<'p, 'f> {
     /// next.
     pub(super) fn scratch(&mut self) -> Output<'_, 'f> {
         Output {
+            reserved: Self::nothing_reserved(self.poller),
             poller: self.poller,
             function: self.function,
             text: String::new(),
         }
     }
 
-    /// Finishes assembly and returns the built string.
-    pub(super) fn into_string(self) -> String {
+    /// What is [`reserved`](Self::reserved) to begin with.
+    fn nothing_reserved(poller: &Poller<'_>) -> usize {
+        if poller.has_allocation_budget() {
+            0
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Finishes assembly and returns the built string, which is accounted for by
+    /// its length: much more room than that isn't for it to keep.
+    pub(super) fn into_string(mut self) -> String {
+        if self.poller.has_allocation_budget() && self.text.capacity() / 2 > self.text.len() {
+            self.text.shrink_to_fit();
+        }
         self.text
+    }
+
+    /// Checks that the allocation budget has room for `additional` more bytes.
+    #[inline]
+    fn budget_for(&mut self, additional: usize) -> Result<(), ExecutionError> {
+        let len = self.text.len().saturating_add(additional);
+        if len > self.reserved {
+            self.poller.reserve((len - self.reserved) as u64)?;
+            self.reserved = len;
+        }
+        Ok(())
     }
 
     /// Makes room for `additional` bytes, which may take copying all there is.

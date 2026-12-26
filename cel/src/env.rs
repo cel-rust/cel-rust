@@ -1,6 +1,6 @@
 use crate::common::{
     decls::{FunctionDecl, Signature},
-    functions::{Function, Interruptible, Op},
+    functions::{Function, Interruptible, LimitedClosure, Op},
     types::{self, Type},
     value::CowVal,
 };
@@ -363,6 +363,18 @@ impl Env {
         op: Interruptible,
     ) -> Result<(), DeclarationError> {
         self.declare_overload(name, id, false, args.into(), Op::Interruptible(op))
+    }
+
+    /// Adds a global function overload, as [`Env::add_overload_with`] does, that
+    /// checks the allocation budget ahead of making its result.
+    pub(crate) fn add_limited_overload_with(
+        &mut self,
+        name: &str,
+        id: &str,
+        args: impl Into<Signature>,
+        op: Box<LimitedClosure>,
+    ) -> Result<(), DeclarationError> {
+        self.declare_overload(name, id, false, args.into(), Op::LimitedClosure(op))
     }
 
     /// Adds a global function overload that hands its only argument straight back.

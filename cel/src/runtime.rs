@@ -82,7 +82,7 @@ pub(crate) use operations::{AccumulatedList, AccumulatedMap};
 
 use crate::common::types::{CelBytes, CelString, Kind};
 use crate::common::value::{CowVal, Val};
-use crate::ExecutionError;
+use crate::{footprint, ExecutionError};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -307,17 +307,20 @@ impl RuntimeOptions {
     /// as elements of a list or a map.
     ///
     /// The interpreter checks the budget ahead of copying a value, concatenating
-    /// two strings or lists, or making a list or a map. What it can't tell the
-    /// size of ahead of time is accounted for right after it's made, and can
+    /// two strings or lists, or making a list or a map, and so do the functions of
+    /// [`extensions`](crate::extensions) whose result can outgrow their arguments,
+    /// as they go: `join`, `replace`, `split`, `format` and `lists.range`. What it
+    /// can't tell the size of ahead of time is accounted for right after it's made, and can
     /// exceed the budget by as much before the evaluation fails:
     ///
-    /// - the result of a function, or of an operator or a lookup that a type of the
+    /// - the result of any other function, or of an operator or a lookup that a type of the
     ///   application's own implements, or a variable that a
     ///   [`VariableResolver`](crate::context::VariableResolver) makes;
     /// - the fields a struct type sets by default;
     /// - the copies of its operands that an error holds.
     ///
-    /// What a function allocates but doesn't return isn't accounted for. Neither is
+    /// Threads that share an evaluation, as a function may start, can each exceed
+    /// it so. What a function allocates but doesn't return isn't accounted for. Neither is
     /// what a value of a type of the application's own holds, but for the size of
     /// its Rust type.
     ///
@@ -452,6 +455,11 @@ impl<'a> Frame<'a> {
                 Err(actual) => allocated = actual,
             }
         }
+    }
+
+    /// Gives back `bytes` that were [`allocate`](Self::allocate)d, but not needed.
+    fn release(&self, bytes: u64) {
+        self.allocated_bytes.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     /// Records that the allocation budget was exceeded.
@@ -718,6 +726,9 @@ fn poll_pair_if_variable(
 /// the built-ins whose work outgrows their arguments: comparing every element
 /// of a list to every other, say.
 ///
+/// It also lets the built-in find out, as it goes, that the allocation budget
+/// has no room for its result: see [`reserve`](Self::reserve).
+///
 /// The built-in counts its steps, and the handle is polled every
 /// [`STEPS_PER_POLL`](Self::STEPS_PER_POLL) of them. They aren't charged to
 /// the iteration budget.
@@ -726,6 +737,10 @@ pub(crate) struct Poller<'a> {
     frame: Option<&'a Frame<'a>>,
     /// The steps taken since the handle was last polled.
     steps: usize,
+    /// The frame whose allocation budget to check, if it has one.
+    budget: Option<&'a Frame<'a>>,
+    /// The bytes the call has reserved so far.
+    reserved: u64,
 }
 
 impl<'a> Poller<'a> {
@@ -741,13 +756,67 @@ impl<'a> Poller<'a> {
         Poller {
             frame: frame.filter(|frame| frame.has_interrupt()),
             steps: 0,
+            budget: frame.filter(|frame| frame.has_allocation_budget()),
+            reserved: 0,
         }
     }
 
-    /// Whether there is a handle to poll. Without one, a built-in is free to
-    /// do its work in one go, when that's faster than in steps.
+    /// Whether there is a handle to poll.
     pub(crate) fn has_interrupt(&self) -> bool {
         self.frame.is_some()
+    }
+
+    /// Whether there is an allocation budget to check.
+    pub(crate) fn has_allocation_budget(&self) -> bool {
+        self.budget.is_some()
+    }
+
+    /// Whether there is nothing to poll, and no budget to check. A built-in is
+    /// then free to do its work in one go, when that's faster than in steps.
+    pub(crate) fn is_unlimited(&self) -> bool {
+        self.frame.is_none() && self.budget.is_none()
+    }
+
+    /// Accounts for `bytes` more, ahead of allocating them for the call's result.
+    ///
+    /// They are for the length of the call: once it returns,
+    /// [`settle`](Self::settle) has its result accounted for in their place.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`ExecutionError::AllocationBudgetExceeded`] when there's no
+    /// room: the built-in should return it at once.
+    #[inline]
+    pub(crate) fn reserve(&mut self, bytes: u64) -> Result<(), ExecutionError> {
+        let Some(frame) = self.budget else {
+            return Ok(());
+        };
+        frame.allocate(bytes)?;
+        self.reserved += bytes;
+        Ok(())
+    }
+
+    /// Accounts for `result`, what the call returned, in place of what it
+    /// [`reserve`](Self::reserve)d: at no time is it not accounted for, which
+    /// threads that share the frame could take for room.
+    pub(crate) fn settle(
+        self,
+        result: &Result<CowVal<'_, '_>, ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        let Some(frame) = self.budget else {
+            return Ok(());
+        };
+        let made = match result {
+            Ok(CowVal::Owned(value)) => footprint::of_copy(value.as_ref()),
+            _ => 0,
+        };
+        match made.checked_sub(self.reserved) {
+            Some(more) => frame.allocate(more),
+            None => {
+                frame.release(self.reserved - made);
+                Ok(())
+            }
+        }
     }
 
     /// Accounts for `steps` more steps, each about as costly as comparing two
@@ -1246,6 +1315,28 @@ mod tests {
         // These make new ones out of them.
         assert_eq!(run(&ctx, "size(s + '')"), allocation_exceeded(1 << 10));
         assert_eq!(run(&ctx, "s"), allocation_exceeded(1 << 10));
+    }
+
+    #[test]
+    fn what_a_call_returns_is_accounted_for_in_place_of_what_it_reserved() {
+        const LIMIT: u64 = 1 << 10;
+        let options = RuntimeOptions::default().with_max_allocated_bytes(LIMIT);
+        let text = Ok(CowVal::owned(CelString::from("a".repeat(100))));
+        let size = footprint::of_copy(text.as_ref().unwrap().as_ref());
+        // More than it took, less, and for nothing.
+        for (reserved, result, made) in [
+            (LIMIT, &text, size),
+            (1, &text, size),
+            (LIMIT, &Err(ExecutionError::Interrupted), 0),
+        ] {
+            let frame = Frame::new(&options, None);
+            let allocated = || frame.allocated_bytes.load(Ordering::Relaxed);
+            let mut poller = Poller::new(Some(&frame));
+            poller.reserve(reserved).unwrap();
+            assert_eq!(allocated(), reserved);
+            poller.settle(result).unwrap();
+            assert_eq!(allocated(), made);
+        }
     }
 
     #[test]
