@@ -2,10 +2,11 @@ use cel::common::types::{CelBool, CelString, STRING_TYPE};
 use cel::common::value::{CowVal, Val};
 use cel::context::{Context, VariableResolver};
 use cel::parser::Parser;
-use cel::{Env, ExecutionError, Program, Value};
+use cel::{Deadline, Env, ExecutionError, Program, RuntimeOptions, Value};
 use criterion::{black_box, criterion_group, BenchmarkId, Criterion};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 const EXPRESSIONS: [(&str, &str); 34] = [
     ("ternary_1", "(false || true) ? 1 : 2"),
@@ -149,10 +150,61 @@ pub fn member_overload_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
+/// What it costs to enforce a limit: with none, which is the baseline, with an
+/// iteration budget alone, and with an interrupt handle that never trips, as
+/// cheap to poll as can be or reading the clock.
+pub fn limits_benchmark(c: &mut Criterion) {
+    let never = || false;
+    let deadline = Deadline::after(Duration::from_secs(24 * 60 * 60));
+    let nested = (0..40).fold(Value::from("a".repeat(1 << 15)), |value, _| {
+        Value::List(vec![value].into())
+    });
+    let mut group = c.benchmark_group("limits");
+    for (name, expr) in [
+        ("equals", "i == i"),
+        ("add", "i + i"),
+        ("all", "ints.all(i, i >= 0)"),
+        ("matches literal", "text.matches('xyz')"),
+        ("matches literals", "text.matches('xyz|qrs')"),
+        ("matches literal prefix", "text.matches('xyz[0-9]+')"),
+        ("matches all", "text.matches('^a+$')"),
+        ("matches short", "'aaaa'.matches('^a+$')"),
+        ("matches word boundary", r"accented.matches('\\bxyz\\b')"),
+        ("format hex", "'%x'.format([text])"),
+        ("format nested", "'%s'.format([nested])"),
+    ] {
+        for limit in ["none", "budget", "handle", "deadline"] {
+            let mut env = Env::stdlib();
+            env.add_extension(cel::extensions::strings)
+                .expect("Must be unique");
+            if limit == "budget" {
+                env.set_options(RuntimeOptions::default().with_max_iterations(u64::MAX));
+            }
+            let env = Arc::new(env);
+            let program = env.compile(expr).expect("Parsing failed");
+            let mut ctx = Context::with_env(env);
+            ctx.add_variable_from_value("i", 1);
+            ctx.add_variable_from_value("ints", (0..300).collect::<Vec<i64>>());
+            ctx.add_variable_from_value("text", "a".repeat(1 << 20));
+            ctx.add_variable_from_value("accented", "é a ".repeat(1 << 12));
+            ctx.add_variable_from_value("nested", nested.clone());
+            match limit {
+                "handle" => ctx.set_interrupt(&never),
+                "deadline" => ctx.set_interrupt(&deadline),
+                _ => {}
+            }
+            group.bench_function(BenchmarkId::new(name, limit), |b| {
+                b.iter(|| program.execute(&ctx).expect("Eval failed!"))
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default();
-    targets = criterion_benchmark, criterion_benchmark_parsing, map_macro_benchmark, member_overload_benchmark
+    targets = criterion_benchmark, criterion_benchmark_parsing, map_macro_benchmark, member_overload_benchmark, limits_benchmark
 }
 
 #[cfg(feature = "dhat-heap")]
