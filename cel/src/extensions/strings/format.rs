@@ -108,7 +108,7 @@ fn format_args(
         next_arg += 1;
     }
     out.push(rest)?;
-    Ok(out.into_string())
+    Ok(out.into_string()?)
 }
 
 /// A clause's conversion, with its precision for those that use it.
@@ -331,10 +331,10 @@ fn string(out: &mut Output<'_, '_>, val: &dyn Val) -> Result<(), FormatError> {
                 let value = values.get(key).map_err(|e| e.to_string())?;
                 let mut formatted_key = out.scratch();
                 string(&mut formatted_key, key)?;
-                let formatted_key = formatted_key.into_string();
+                let formatted_key = formatted_key.into_string()?;
                 let mut formatted_value = out.scratch();
                 string(&mut formatted_value, value.as_ref())?;
-                entries.push((formatted_key, formatted_value.into_string()));
+                entries.push((formatted_key, formatted_value.into_string()?));
             }
             // By the formatted keys, as the spec has it, then values: keys of
             // different types can format alike.
@@ -495,7 +495,7 @@ mod tests {
             let mut poller = Poller::new(None);
             let mut out = Output::with_capacity(&mut poller, "format", 0).unwrap();
             super::lossy_utf8(&mut out, bytes).unwrap();
-            out.into_string()
+            out.into_string().unwrap()
         };
         assert_eq!(lossy_utf8(b"xyz"), "xyz");
         assert_eq!(lossy_utf8(b"\xff\xfe"), "\u{fffd}");

@@ -260,7 +260,7 @@ fn join_with<'b, 'v>(
         joined.push(sep)?;
         joined.push(part)?;
     }
-    Ok(CowVal::owned(CelString::from(joined.into_string())))
+    Ok(CowVal::owned(CelString::from(joined.into_string()?)))
 }
 
 fn lower_ascii(this: &CelString<'_>) -> CelString<'static> {
@@ -331,7 +331,7 @@ fn replace_first<'b, 'v>(
             rest_at = at + from.len();
         }
         replaced.push(&this[rest_at..])?;
-        replaced.into_string()
+        replaced.into_string()?
     };
     Ok(CowVal::owned(CelString::from(replaced)))
 }

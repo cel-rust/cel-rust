@@ -19,8 +19,11 @@ pub(super) struct Output<'p, 'f> {
     /// The name of the built-in, for errors to tell.
     function: &'static str,
     text: String,
-    /// The length, in bytes, that the allocation budget is known to have room
-    /// for: any, if there is none.
+    /// The bytes that the allocation budget, if any, has been charged for. It's
+    /// charged for what the buffer has to hold each time it grows, not for each
+    /// part, as most are small and there are many: until
+    /// [`into_string`](Self::into_string), what's put together can be as much
+    /// longer as the buffer had to spare.
     reserved: usize,
 }
 
@@ -32,12 +35,11 @@ impl<'p, 'f> Output<'p, 'f> {
         len: usize,
     ) -> Result<Self, ExecutionError> {
         let mut output = Self {
-            reserved: Self::nothing_reserved(poller),
             poller,
             function,
             text: String::new(),
+            reserved: 0,
         };
-        output.budget_for(len)?;
         output.try_reserve(len)?;
         Ok(output)
     }
@@ -45,7 +47,6 @@ impl<'p, 'f> Output<'p, 'f> {
     /// Ensures there is room for at least `additional` more bytes, polling if
     /// growing would copy the existing buffer.
     pub(super) fn reserve(&mut self, additional: usize) -> Result<(), ExecutionError> {
-        self.budget_for(additional)?;
         if additional > self.text.capacity() - self.text.len() {
             self.grow(additional)?;
         }
@@ -55,7 +56,6 @@ impl<'p, 'f> Output<'p, 'f> {
     /// Appends `part`, polling for both any buffer growth and the copy itself.
     #[inline]
     pub(super) fn push(&mut self, part: &str) -> Result<(), ExecutionError> {
-        self.budget_for(part.len())?;
         if part.len() > self.text.capacity() - self.text.len() {
             self.grow(part.len())?;
         }
@@ -100,33 +100,26 @@ impl<'p, 'f> Output<'p, 'f> {
     /// next.
     pub(super) fn scratch(&mut self) -> Output<'_, 'f> {
         Output {
-            reserved: Self::nothing_reserved(self.poller),
             poller: self.poller,
             function: self.function,
             text: String::new(),
-        }
-    }
-
-    /// What is [`reserved`](Self::reserved) to begin with.
-    fn nothing_reserved(poller: &Poller<'_>) -> usize {
-        if poller.has_allocation_budget() {
-            0
-        } else {
-            usize::MAX
+            reserved: 0,
         }
     }
 
     /// Finishes assembly and returns the built string, which is accounted for by
     /// its length: much more room than that isn't for it to keep.
-    pub(super) fn into_string(mut self) -> String {
-        if self.poller.has_allocation_budget() && self.text.capacity() / 2 > self.text.len() {
-            self.text.shrink_to_fit();
+    pub(super) fn into_string(mut self) -> Result<String, ExecutionError> {
+        if self.poller.has_allocation_budget() {
+            self.budget_for(0)?;
+            if self.text.capacity() / 2 > self.text.len() {
+                self.text.shrink_to_fit();
+            }
         }
-        self.text
+        Ok(self.text)
     }
 
-    /// Checks that the allocation budget has room for `additional` more bytes.
-    #[inline]
+    /// Charges the allocation budget for `additional` more bytes than there are.
     fn budget_for(&mut self, additional: usize) -> Result<(), ExecutionError> {
         let len = self.text.len().saturating_add(additional);
         if len > self.reserved {
@@ -144,6 +137,7 @@ impl<'p, 'f> Output<'p, 'f> {
     }
 
     fn try_reserve(&mut self, additional: usize) -> Result<(), ExecutionError> {
+        self.budget_for(additional)?;
         self.text.try_reserve(additional).map_err(|_| {
             ExecutionError::function_error(
                 self.function,
@@ -201,11 +195,33 @@ mod tests {
     }
 
     #[test]
+    fn what_fits_in_the_buffer_is_accounted_for_in_the_end() {
+        let assemble = |limit: u64| {
+            let options = RuntimeOptions::default().with_max_allocated_bytes(limit);
+            let frame = Frame::new(&options, None);
+            let mut poller = Poller::new(Some(&frame));
+            let mut output = Output::with_capacity(&mut poller, "format", 100)?;
+            output.push(&"a".repeat(100))?;
+            // Grows to more than it takes, which the next part fits in.
+            output.push("a")?;
+            assert!(output.text.capacity() >= 150);
+            output.push(&"a".repeat(49))?;
+            assert_eq!(output.reserved, 101);
+            output.into_string()
+        };
+        assert_eq!(assemble(150), Ok("a".repeat(150)));
+        for limit in [149, 101, 100, 99] {
+            let exceeded = ExecutionError::AllocationBudgetExceeded { limit };
+            assert_eq!(assemble(limit), Err(exceeded));
+        }
+    }
+
+    #[test]
     fn write_fmt_streams_and_propagates_interrupts() {
         let mut poller = Poller::new(None);
         let mut out = Output::with_capacity(&mut poller, "format", 0).unwrap();
         out.write_fmt(format_args!("{}-{:X}", -42, 255u64)).unwrap();
-        assert_eq!(out.into_string(), "-42-FF");
+        assert_eq!(out.into_string().unwrap(), "-42-FF");
 
         let interrupt = || true;
         let frame = Frame::new(&RuntimeOptions::default(), Some(&interrupt));
