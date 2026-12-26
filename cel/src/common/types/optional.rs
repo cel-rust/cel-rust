@@ -308,7 +308,7 @@ pub(crate) fn stdlib(env: &mut crate::Env) {
         optional_of_non_zero_value,
     )
     .expect("Must be unique");
-    env.add_member_overload(
+    env.add_forwarding_member_overload(
         "value",
         "optional_value",
         OPTIONAL_OF_V,
@@ -324,7 +324,7 @@ pub(crate) fn stdlib(env: &mut crate::Env) {
         optional_has_value,
     )
     .expect("Must be unique");
-    env.add_member_overload(
+    env.add_forwarding_member_overload(
         "or",
         "optional_or_optional",
         OPTIONAL_OF_V,
@@ -332,7 +332,7 @@ pub(crate) fn stdlib(env: &mut crate::Env) {
         optional_or_optional,
     )
     .expect("Must be unique");
-    env.add_member_overload(
+    env.add_forwarding_member_overload(
         "orValue",
         "optional_or_value",
         OPTIONAL_OF_V,

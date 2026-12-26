@@ -60,6 +60,11 @@ impl<'v> Struct<'v> {
         self.entries.clone()
     }
 
+    /// The fields that are set, by name.
+    pub(crate) fn fields<'b>(&'b self) -> impl Iterator<Item = (&'b str, &'b (dyn Val + 'v))> {
+        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_ref()))
+    }
+
     /// Copies the struct so that it owns all of its data, converting each
     /// field through [`Value`](crate::Value).
     ///

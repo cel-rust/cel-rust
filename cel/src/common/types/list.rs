@@ -300,6 +300,29 @@ impl<'b, 'v: 'w, 'w> traits::Iterator<'b, 'w> for SliceIterator<'b, 'v> {
     }
 }
 
+/// Calls `f` with each element of `list` in turn, until it fails.
+///
+/// # Errors
+///
+/// Fails with [`ExecutionError::UnexpectedType`] when `list` can't be iterated,
+/// and as `f` does.
+pub(crate) fn for_each_element<'v>(
+    list: &(dyn Val + 'v),
+    mut f: impl FnMut(&(dyn Val + 'v)) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    let mut items = list
+        .as_iterable()
+        .ok_or_else(|| ExecutionError::UnexpectedType {
+            got: list.get_type().name().to_owned(),
+            want: "iterable".to_owned(),
+        })?
+        .iter();
+    while let Some(item) = items.next() {
+        f(item)?;
+    }
+    Ok(())
+}
+
 /// A list under construction, appended to in place.
 ///
 /// `MutableList` is an internal helper used by the comprehension evaluator
@@ -327,17 +350,15 @@ impl<'v> MutableList<'v> {
 
     /// Appends a copy of every element of `rhs`, which must be a list.
     pub fn extend(&mut self, rhs: &(dyn Val + 'v)) -> Result<(), ExecutionError> {
-        let mut items = rhs
-            .as_iterable()
-            .ok_or_else(|| ExecutionError::UnexpectedType {
-                got: rhs.get_type().name().to_owned(),
-                want: "iterable".to_owned(),
-            })?
-            .iter();
-        while let Some(item) = items.next() {
-            self.0.push(item.clone_as_boxed());
-        }
-        Ok(())
+        for_each_element(rhs, |item| {
+            self.push(item.clone_as_boxed());
+            Ok(())
+        })
+    }
+
+    /// Appends `item`.
+    pub(crate) fn push(&mut self, item: Box<dyn Val + 'v>) {
+        self.0.push(item);
     }
 
     /// Converts the mutable list into an immutable [`DefaultList`], reusing

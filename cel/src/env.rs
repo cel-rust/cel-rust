@@ -1,6 +1,6 @@
 use crate::common::{
     decls::{FunctionDecl, Signature},
-    functions::{Function, Op},
+    functions::{Function, Interruptible, LimitedClosure, Op},
     types::{self, Type},
     value::CowVal,
 };
@@ -305,7 +305,7 @@ impl Env {
         args: impl Into<Signature>,
         op: Function,
     ) -> Result<(), DeclarationError> {
-        self.declare_overload(name, id, args.into(), Op::Function(op))
+        self.declare_overload(name, id, false, args.into(), Op::Function(op))
     }
 
     /// Adds a global function overload, as [`Env::add_overload`] does, that a
@@ -350,31 +350,86 @@ impl Env {
             + std::panic::RefUnwindSafe
             + 'static,
     {
-        self.declare_overload(name, id, args.into(), Op::Closure(Box::new(op)))
+        self.declare_overload(name, id, false, args.into(), Op::Closure(Box::new(op)))
     }
 
+    /// Adds a global function overload, as [`Env::add_overload`] does, that
+    /// polls the interrupt handle as it works.
+    pub(crate) fn add_interruptible_overload(
+        &mut self,
+        name: &str,
+        id: &str,
+        args: impl Into<Signature>,
+        op: Interruptible,
+    ) -> Result<(), DeclarationError> {
+        self.declare_overload(name, id, false, args.into(), Op::Interruptible(op))
+    }
+
+    /// Adds a global function overload, as [`Env::add_overload_with`] does, that
+    /// checks the allocation budget ahead of making its result.
+    pub(crate) fn add_limited_overload_with(
+        &mut self,
+        name: &str,
+        id: &str,
+        args: impl Into<Signature>,
+        op: Box<LimitedClosure>,
+    ) -> Result<(), DeclarationError> {
+        self.declare_overload(name, id, false, args.into(), Op::LimitedClosure(op))
+    }
+
+    /// Adds a global function overload that hands its only argument straight back.
+    pub(crate) fn add_identity_overload(
+        &mut self,
+        name: &str,
+        id: &str,
+        args: impl Into<Signature>,
+    ) -> Result<(), DeclarationError> {
+        self.declare_overload(name, id, false, args.into(), Op::Forwarding(types::noop))
+    }
+
+    /// Adds a member function overload, as [`Env::add_member_overload`] does, that
+    /// hands back its target, an argument, or what one of them holds: the allocation
+    /// budget isn't charged for it again.
+    pub(crate) fn add_forwarding_member_overload(
+        &mut self,
+        name: &str,
+        id: &str,
+        target: Type,
+        args: impl Into<Signature>,
+        op: Function,
+    ) -> Result<(), DeclarationError> {
+        let signature = args.into().with_receiver(target);
+        self.declare_overload(name, id, true, signature, Op::Forwarding(op))
+    }
+
+    /// Adds an overload to `name`; for a member overload, `signature` starts
+    /// with the receiver type.
     fn declare_overload(
         &mut self,
         name: &str,
         id: &str,
+        member_function: bool,
         signature: Signature,
         op: Op,
     ) -> Result<(), DeclarationError> {
         match self.functions.entry(name.to_owned()) {
             Vacant(vacant_entry) => {
                 let mut value = FunctionDecl::new(name);
-                value.add_overload(id.to_string(), false, signature, op)?;
+                value.add_overload(id.to_string(), member_function, signature, op)?;
                 vacant_entry.insert(value);
-                if let Some((namespace, _)) = name.split_once('.') {
-                    self.namespaces.insert(namespace.to_owned());
+                if !member_function {
+                    if let Some((namespace, _)) = name.split_once('.') {
+                        self.namespaces.insert(namespace.to_owned());
+                    }
                 }
                 Ok(())
             }
-            Occupied(occupied_entry) => {
-                occupied_entry
-                    .into_mut()
-                    .add_overload(id.to_string(), false, signature, op)
-            }
+            Occupied(occupied_entry) => occupied_entry.into_mut().add_overload(
+                id.to_string(),
+                member_function,
+                signature,
+                op,
+            ),
         }
     }
 
@@ -386,6 +441,10 @@ impl Env {
     ///
     /// `None` as well when that overload is implemented by a closure, added
     /// with [`Env::add_overload_with`]: it has no [`Function`] to return.
+    ///
+    /// Called outside of an evaluation, the function has no
+    /// [`Interrupt`](crate::Interrupt) handle to poll as it works, as `matches`
+    /// does within one.
     pub fn find_overload(&self, name: &str, args: &[CowVal<'_, '_>]) -> Option<Function> {
         match self.functions.get(name) {
             None => None,
@@ -441,20 +500,21 @@ impl Env {
         op: Function,
     ) -> Result<(), DeclarationError> {
         let signature = args.into().with_receiver(target);
-        let op = Op::Function(op);
-        match self.functions.entry(name.to_owned()) {
-            Vacant(vacant_entry) => {
-                let mut value = FunctionDecl::new(name);
-                value.add_overload(id.to_string(), true, signature, op)?;
-                vacant_entry.insert(value);
-                Ok(())
-            }
-            Occupied(occupied_entry) => {
-                occupied_entry
-                    .into_mut()
-                    .add_overload(id.to_string(), true, signature, op)
-            }
-        }
+        self.declare_overload(name, id, true, signature, Op::Function(op))
+    }
+
+    /// Adds a member function overload, as [`Env::add_member_overload`] does,
+    /// that polls the interrupt handle as it works.
+    pub(crate) fn add_interruptible_member_overload(
+        &mut self,
+        name: &str,
+        id: &str,
+        target: Type,
+        args: impl Into<Signature>,
+        op: Interruptible,
+    ) -> Result<(), DeclarationError> {
+        let signature = args.into().with_receiver(target);
+        self.declare_overload(name, id, true, signature, Op::Interruptible(op))
     }
 
     pub(crate) fn has_member_overload(&self, name: &str) -> bool {
@@ -1728,10 +1788,81 @@ mod tests {
         assert!(env.find_overload("f", &string()).is_none());
         for args in [int, string] {
             let op = env.find_op("f", false, &args()).unwrap();
-            assert!(op.call(args()).is_ok());
+            assert!(op.call(crate::runtime::Limits::default(), args()).is_ok());
             assert!(env.find_op("f", true, &args()).is_none());
         }
         assert!(env.find_op("g", false, &int()).is_none());
+    }
+
+    /// The built-ins that poll the interrupt handle are functions all the same.
+    #[test]
+    fn find_overload_finds_the_built_ins_that_poll() {
+        use crate::common::types::{CelInt, CelList, CelString};
+        use crate::common::value::Val;
+        use crate::Value;
+
+        let mut env = Env::stdlib();
+        env.add_extension(crate::extensions::lists).unwrap();
+        env.add_extension(crate::extensions::sets).unwrap();
+        env.add_extension(crate::extensions::strings).unwrap();
+        let string = |s: &'static str| CowVal::owned(CelString::from(s));
+        let list = || {
+            let item: Box<dyn Val> = Box::new(CelString::from("a"));
+            CowVal::owned(CelList::from(vec![item]))
+        };
+        let int = || CowVal::owned(CelInt::from(1));
+        let yes = Value::Bool(true);
+        for (name, member, args, expected) in [
+            #[cfg(feature = "regex")]
+            (
+                "matches",
+                false,
+                vec![string("a"), string("a")],
+                yes.clone(),
+            ),
+            #[cfg(feature = "regex")]
+            ("matches", true, vec![string("a"), string("a")], yes.clone()),
+            ("sets.contains", false, vec![list(), list()], yes.clone()),
+            ("sets.equivalent", false, vec![list(), list()], yes.clone()),
+            ("sets.intersects", false, vec![list(), list()], yes),
+            ("distinct", true, vec![list()], vec!["a"].into()),
+            ("join", true, vec![list()], "a".into()),
+            ("join", true, vec![list(), string("-")], "a".into()),
+            (
+                "replace",
+                true,
+                vec![string("aa"), string("a"), string("b")],
+                "bb".into(),
+            ),
+            (
+                "replace",
+                true,
+                vec![string("aa"), string("a"), string("b"), int()],
+                "ba".into(),
+            ),
+            ("format", true, vec![string("<%s>"), list()], "<a>".into()),
+        ] {
+            if !member {
+                assert!(env.find_overload(name, &args).is_some(), "{name}");
+            }
+            let function = env
+                .function(name)
+                .and_then(|function| function.find_overload(member, &args))
+                .unwrap_or_else(|| panic!("no function for {name}"));
+            // Nothing checks the arguments ahead of a direct call.
+            let mut too_many = args.clone();
+            too_many.push(int());
+            assert_eq!(
+                function(too_many).err(),
+                Some(ExecutionError::invalid_argument_count(
+                    args.len(),
+                    args.len() + 1
+                )),
+                "{name}"
+            );
+            let result = function(args).unwrap();
+            assert_eq!(Value::try_from(result.as_ref()), Ok(expected), "{name}");
+        }
     }
 
     #[test]

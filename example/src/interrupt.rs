@@ -33,7 +33,8 @@ fn main() {
     // 2. Cancel an evaluation after a deadline.
     //
     // Interrupt handles are per evaluation, so they are set on the `Context`.
-    // The interpreter polls the handle while iterating comprehensions.
+    // The handle is polled throughout the evaluation: on every comprehension
+    // iteration here, but function calls are interrupted too.
     let env = Arc::new(Env::stdlib());
     let program = env.compile(SLOW).unwrap();
     let deadline = Deadline::after(Duration::from_millis(50));

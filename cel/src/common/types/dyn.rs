@@ -1,20 +1,14 @@
 use crate::common::decls::Signature;
-use crate::common::value::CowVal;
-use crate::ExecutionError;
 
 /// `dyn` has no effect at runtime, it only signals to a type checker that its argument
 /// should be treated as dynamically typed. Returning the argument unchanged matches the
 /// `identity` binding cel-go declares for the same overload.
-fn to_dyn<'b, 'v>(mut args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
-    Ok(args.remove(0))
-}
-
 pub(crate) fn stdlib(env: &mut crate::Env) {
     // As the spec's standard definitions declare it, for containers too. The
     // spec's prose on gradual type checking does have a list be `list(dyn)`, but
     // that can't be declared: it would be up to a type checker.
     let signature = Signature::new(vec![super::PARAM_V]).returns(super::DYN_TYPE);
-    env.add_overload("dyn", "to_dyn", signature, to_dyn)
+    env.add_identity_overload("dyn", "to_dyn", signature)
         .expect("Must be unique id");
 }
 

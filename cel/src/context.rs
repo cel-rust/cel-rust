@@ -161,7 +161,8 @@ impl<'p, 'v> Context<'p, 'v> {
         }
     }
 
-    /// Sets the [`Interrupt`] handle polled while evaluating comprehensions.
+    /// Sets the [`Interrupt`] handle polled throughout an evaluation, see
+    /// [`runtime`](crate::runtime#when-the-handle-is-polled) for when.
     ///
     /// The handle is consulted for every evaluation performed with this context
     /// (or a scope derived from it) until it is replaced. When it reports an
@@ -207,6 +208,7 @@ impl<'p, 'v> Context<'p, 'v> {
     }
 
     /// The [`Frame`] of the evaluation this context takes part in, if any.
+    #[inline]
     pub(crate) fn frame(&self) -> Option<&Frame<'v>> {
         match self {
             Context::Root { .. } => None,
@@ -215,11 +217,11 @@ impl<'p, 'v> Context<'p, 'v> {
     }
 
     /// Whether an evaluation with this context needs a [`Frame`]: whether
-    /// there is an iteration budget on the [`Env`], or an [`Interrupt`]
+    /// there is a budget on the [`Env`], or an [`Interrupt`]
     /// handle set. An evaluation that needs none runs without one, and pays
     /// nothing for it.
     pub(crate) fn needs_frame(&self) -> bool {
-        self.env().options().max_iterations() > 0 || self.interrupt().is_some()
+        self.env().options().has_budget() || self.interrupt().is_some()
     }
 
     /// Creates an inner scope carrying a fresh [`Frame`] for a new evaluation.

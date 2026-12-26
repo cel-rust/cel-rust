@@ -36,6 +36,11 @@ impl CelType {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// Whether copying this doesn't copy its name.
+    pub(crate) fn has_static_name(&self) -> bool {
+        matches!(self.name, Cow::Borrowed(_))
+    }
 }
 
 /// The type value of `t`, sharing its name when it is `'static`.

@@ -84,6 +84,7 @@ pub(crate) mod int;
 pub(crate) mod list;
 pub(crate) mod map;
 pub(crate) mod null;
+pub(crate) mod numeric;
 pub(crate) mod optional;
 pub(crate) mod string;
 pub(crate) mod r#struct;
@@ -660,9 +661,10 @@ impl<'v> Builtin<'v> {
     }
 }
 
-/// The identity overload: hands the argument straight back, keeping a borrow
-/// borrowed rather than cloning the value out of it.
-fn noop<'b, 'v>(mut args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
+/// [`Op::Identity`](crate::common::functions::Op) as a function.
+pub(crate) fn noop<'b, 'v>(
+    mut args: Vec<CowVal<'b, 'v>>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
     Ok(args.remove(0))
 }
 

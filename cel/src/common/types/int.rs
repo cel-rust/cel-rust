@@ -1,5 +1,6 @@
+use crate::common::traits;
 use crate::common::traits::Negator;
-use crate::common::traits::{self, Comparer};
+use crate::common::types::numeric::Number;
 use crate::common::types::{CelDouble, CelString, CelUInt, Type};
 use crate::common::value::{CowVal, StaticVal, Val};
 use crate::{ExecutionError, Value};
@@ -96,9 +97,10 @@ impl Val for Int {
     }
 
     fn equals(&self, other: &dyn Val) -> bool {
-        self.compare(other)
-            .map(|r| r == Ordering::Equal)
-            .unwrap_or(false)
+        match other.downcast_ref::<Self>() {
+            Some(other) => self.0 == other.0,
+            None => Number::Int(self.0).partial_cmp_val(other) == Some(Ordering::Equal),
+        }
     }
 
     fn clone_as_boxed<'v>(&self) -> Box<dyn Val + 'v>
@@ -137,21 +139,7 @@ impl traits::Adder for Int {
 
 impl traits::Comparer for Int {
     fn compare(&self, rhs: &dyn Val) -> Result<Ordering, ExecutionError> {
-        if let Some(i) = rhs.downcast_ref::<Self>() {
-            Ok(self.0.cmp(&i.0))
-        } else if let Some(u) = rhs.downcast_ref::<CelUInt>() {
-            Ok((*self.inner())
-                .try_into()
-                .map(|a: u64| a.cmp(u.inner()))
-                // If the i64 doesn't fit into a u64 it must be less than 0.
-                .unwrap_or(Ordering::Less))
-        } else if let Some(d) = rhs.downcast_ref::<CelDouble>() {
-            Ok((*self.inner() as f64)
-                .partial_cmp(d.inner())
-                .ok_or_else(|| ExecutionError::values_not_comparable(self, rhs))?)
-        } else {
-            Err(ExecutionError::values_not_comparable(self, rhs))
-        }
+        Number::Int(self.0).compare_val(self, rhs)
     }
 }
 

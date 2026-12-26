@@ -238,13 +238,8 @@ pub(crate) fn stdlib(env: &mut crate::Env) {
         string_to_bytes,
     )
     .expect("Must be unique id");
-    env.add_overload(
-        "bytes",
-        "bytes_to_bytes",
-        vec![super::BYTES_TYPE],
-        super::noop,
-    )
-    .expect("Must be unique id");
+    env.add_identity_overload("bytes", "bytes_to_bytes", vec![super::BYTES_TYPE])
+        .expect("Must be unique id");
     crate::add_overload!(env, fn size: (Bytes) -> CelInt, id = "size_bytes")
         .expect("Must be unique id");
     crate::add_member_overload!(env, fn size: (Bytes) -> CelInt,

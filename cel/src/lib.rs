@@ -30,6 +30,7 @@ mod container;
 pub mod context;
 mod env;
 pub mod extensions;
+mod footprint;
 pub mod parser;
 
 pub use common::ast::IdedExpr;
@@ -90,6 +91,11 @@ impl OverloadError {
             argument_types: argument_types.into(),
             member_function,
         }
+    }
+
+    /// The length, in bytes, of all the names this holds.
+    pub(crate) fn names_len(&self) -> usize {
+        self.function.len() + self.argument_types.iter().map(String::len).sum::<usize>()
     }
 
     /// Returns the operator or function name.
@@ -219,6 +225,13 @@ pub enum ExecutionError {
     /// exceeded` aborts its evaluation.
     #[error("iteration budget of {limit} exceeded")]
     IterationBudgetExceeded { limit: u64 },
+    /// The evaluation needed more memory than allowed by
+    /// [`RuntimeOptions::with_max_allocated_bytes`].
+    ///
+    /// This error is fatal: it is never absorbed by `||`, `&&`, `all`,
+    /// `exists`, or optional accessors.
+    #[error("allocation budget of {limit} bytes exceeded")]
+    AllocationBudgetExceeded { limit: u64 },
 }
 
 impl ExecutionError {
@@ -247,23 +260,16 @@ impl ExecutionError {
         ExecutionError::NoSuchOverload(overload)
     }
 
-    pub(crate) fn with_overload_context(self, context: ExecutionError) -> Self {
-        self.with_lazy_overload_context(|| context)
-    }
-
-    /// Like [`with_overload_context`](Self::with_overload_context), but the context
-    /// is only built if it is going to replace `self`.
-    pub(crate) fn with_lazy_overload_context(
-        self,
-        context: impl FnOnce() -> ExecutionError,
-    ) -> Self {
-        match self {
+    /// Whether this only says that values were of the wrong types, or of types that
+    /// don't go together, but not what for.
+    pub(crate) fn is_about_types(&self) -> bool {
+        matches!(
+            self,
             ExecutionError::NoSuchOverload(_)
-            | ExecutionError::ValuesNotComparable(_, _)
-            | ExecutionError::UnsupportedKeyType(_)
-            | ExecutionError::UnexpectedType { .. } => context(),
-            error => error,
-        }
+                | ExecutionError::ValuesNotComparable(_, _)
+                | ExecutionError::UnsupportedKeyType(_)
+                | ExecutionError::UnexpectedType { .. }
+        )
     }
 
     pub(crate) fn values_not_comparable(
@@ -293,7 +299,9 @@ impl ExecutionError {
     pub(crate) fn is_fatal(&self) -> bool {
         matches!(
             self,
-            ExecutionError::Interrupted | ExecutionError::IterationBudgetExceeded { .. }
+            ExecutionError::Interrupted
+                | ExecutionError::IterationBudgetExceeded { .. }
+                | ExecutionError::AllocationBudgetExceeded { .. }
         )
     }
 

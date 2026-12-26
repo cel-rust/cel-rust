@@ -1,3 +1,8 @@
+#[cfg(feature = "regex")]
+mod matches;
+
+#[cfg(feature = "regex")]
+use crate::common::functions::interruptible;
 use crate::common::traits::{Adder, Comparer, Sizer, Zeroer};
 use crate::common::types::{CelBool, CelBytes, CelDouble, CelInt, CelUInt, Type};
 #[cfg(feature = "chrono")]
@@ -247,17 +252,6 @@ fn size(this: &String<'_>) -> CelInt {
     Sizer::size(this)
 }
 
-#[cfg(feature = "regex")]
-fn matches(this: &String<'_>, re: &String<'_>) -> Result<CelBool, ExecutionError> {
-    match regex::Regex::new(re.inner()) {
-        Ok(compiled) => Ok(CelBool::from(compiled.is_match(this.inner()))),
-        Err(err) => Err(ExecutionError::FunctionError {
-            function: "matches".to_string(),
-            message: format!("'{}' not a valid regex:\n{err}", re.inner()),
-        }),
-    }
-}
-
 fn string_from_bool(this: &CelBool) -> String<'static> {
     String::from(this.to_string())
 }
@@ -296,14 +290,8 @@ fn string_from_duration(this: &CelDuration) -> String<'static> {
 pub(crate) fn stdlib(env: &mut crate::Env) {
     env.add_type(crate::common::types::STRING_TYPE)
         .expect("Must be unique");
-    // Hand-written: `string(s)` is the identity and keeps the borrow.
-    env.add_overload(
-        "string",
-        "string_to_string",
-        vec![super::STRING_TYPE],
-        super::noop,
-    )
-    .expect("Must be unique id");
+    env.add_identity_overload("string", "string_to_string", vec![super::STRING_TYPE])
+        .expect("Must be unique id");
     crate::add_overload!(env, fn string_from_bool: (CelBool) -> String,
         name = "string", id = "bool_to_string")
     .expect("Must be unique id");
@@ -343,11 +331,21 @@ pub(crate) fn stdlib(env: &mut crate::Env) {
         .expect("Must be unique id");
     #[cfg(feature = "regex")]
     {
-        crate::add_overload!(env, fn matches: (String, String) -> Result<CelBool>,
-            id = "matches")
+        env.add_interruptible_overload(
+            "matches",
+            "matches",
+            vec![super::STRING_TYPE, super::STRING_TYPE],
+            interruptible!(matches::matches),
+        )
         .expect("Must be unique id");
-        crate::add_member_overload!(env, fn matches: (String, String) -> Result<CelBool>)
-            .expect("Must be unique id");
+        env.add_interruptible_member_overload(
+            "matches",
+            "string.matches(string)",
+            super::STRING_TYPE,
+            vec![super::STRING_TYPE],
+            interruptible!(matches::matches),
+        )
+        .expect("Must be unique id");
     }
 }
 
