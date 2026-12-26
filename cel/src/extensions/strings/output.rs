@@ -1,8 +1,9 @@
 //! Bounded, interruptible string assembly shared by the strings extension's
-//! growing built-ins (`join`, `replace`).
+//! growing built-ins (`join`, `replace`, `format`).
 
 use crate::runtime::Poller;
 use crate::ExecutionError;
+use std::fmt::{self, Write as _};
 
 /// The result of a built-in that may outgrow its arguments, put together piece
 /// by piece.
@@ -35,6 +36,15 @@ impl<'p, 'f> Output<'p, 'f> {
         Ok(output)
     }
 
+    /// Ensures there is room for at least `additional` more bytes, polling if
+    /// growing would copy the existing buffer.
+    pub(super) fn reserve(&mut self, additional: usize) -> Result<(), ExecutionError> {
+        if additional > self.text.capacity() - self.text.len() {
+            self.grow(additional)?;
+        }
+        Ok(())
+    }
+
     /// Appends `part`, polling for both any buffer growth and the copy itself.
     #[inline]
     pub(super) fn push(&mut self, part: &str) -> Result<(), ExecutionError> {
@@ -44,6 +54,48 @@ impl<'p, 'f> Output<'p, 'f> {
         self.poller.advance_bytes(part.len())?;
         self.text.push_str(part);
         Ok(())
+    }
+
+    /// Appends formatted output directly into the buffer without an
+    /// intermediate heap `String`.
+    pub(super) fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> Result<(), ExecutionError> {
+        struct Adapter<'a, 'p, 'f> {
+            out: &'a mut Output<'p, 'f>,
+            error: Option<ExecutionError>,
+        }
+
+        impl fmt::Write for Adapter<'_, '_, '_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                match self.out.push(s) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        self.error = Some(err);
+                        Err(fmt::Error)
+                    }
+                }
+            }
+        }
+
+        let mut adapter = Adapter {
+            out: self,
+            error: None,
+        };
+        match adapter.write_fmt(args) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(adapter
+                .error
+                .expect("Output::write_fmt only fails when push fails")),
+        }
+    }
+
+    /// An empty output of the same built-in, to put a part together that isn't
+    /// next.
+    pub(super) fn scratch(&mut self) -> Output<'_, 'f> {
+        Output {
+            poller: self.poller,
+            function: self.function,
+            text: String::new(),
+        }
     }
 
     /// Finishes assembly and returns the built string.
@@ -113,5 +165,23 @@ mod tests {
         // There is no room left: this takes copying `full`.
         assert_eq!(polls_after("b"), 1);
         assert_eq!(polls_after("c"), 0);
+    }
+
+    #[test]
+    fn write_fmt_streams_and_propagates_interrupts() {
+        let mut poller = Poller::new(None);
+        let mut out = Output::with_capacity(&mut poller, "format", 0).unwrap();
+        out.write_fmt(format_args!("{}-{:X}", -42, 255u64)).unwrap();
+        assert_eq!(out.into_string(), "-42-FF");
+
+        let interrupt = || true;
+        let frame = Frame::new(&RuntimeOptions::default(), Some(&interrupt));
+        let mut poller = Poller::new(Some(&frame));
+        let mut out = Output::with_capacity(&mut poller, "format", 0).unwrap();
+        let large = "x".repeat(1 << 20);
+        assert_eq!(
+            out.write_fmt(format_args!("{large}")),
+            Err(ExecutionError::Interrupted)
+        );
     }
 }

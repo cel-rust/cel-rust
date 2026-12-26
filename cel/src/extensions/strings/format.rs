@@ -4,6 +4,7 @@
 //! A clause is `%[.precision]conversion`, and `%%` is a literal `%`. Each
 //! clause takes the next argument of the list.
 
+use super::Output;
 use crate::common::traits::{Indexer, Iterable};
 use crate::common::types::{
     CelBool, CelBytes, CelDouble, CelInt, CelString, CelType, CelUInt, Kind,
@@ -11,6 +12,7 @@ use crate::common::types::{
 #[cfg(feature = "chrono")]
 use crate::common::types::{CelDuration, CelTimestamp};
 use crate::common::value::{CowVal, Val};
+use crate::runtime::Poller;
 use crate::ExecutionError;
 
 /// The precision of `%f` and `%e` when the clause has none.
@@ -20,34 +22,74 @@ const DEFAULT_PRECISION: usize = 6;
 /// written out, so the precision bounds the size of the result.
 const MAX_PRECISION: usize = 100;
 
-pub(super) fn format<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
-    match args.as_slice() {
-        [this, list] => {
-            let this = super::arg::<CelString>(this.as_ref())?;
-            let mut items = super::iterable(list.as_ref())?.iter();
-            let mut args = Vec::new();
-            while let Some(item) = items.next() {
-                args.push(item);
-            }
-            format_args(this, &args)
-                .map(|s| CowVal::owned(CelString::from(s)))
-                .map_err(|message| ExecutionError::function_error("format", message))
+/// Why formatting failed.
+#[derive(Debug)]
+enum FormatError {
+    /// An argument or a clause is at fault, as the message says.
+    Invalid(String),
+    /// Nothing is: the interrupt handle has tripped, or there is no memory left
+    /// for the result.
+    Aborted(ExecutionError),
+}
+
+impl FormatError {
+    /// Says in which `context` the error came up, unless formatting was aborted.
+    fn within(self, context: &str) -> Self {
+        match self {
+            Self::Invalid(message) => Self::Invalid(format!("{context}: {message}")),
+            Self::Aborted(_) => self,
         }
-        _ => Err(ExecutionError::invalid_argument_count(2, args.len())),
+    }
+}
+
+impl From<String> for FormatError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl From<ExecutionError> for FormatError {
+    /// What an [`Output`] fails with.
+    fn from(error: ExecutionError) -> Self {
+        Self::Aborted(error)
+    }
+}
+
+pub(super) fn format<'b, 'v>(
+    poller: &mut Poller<'_>,
+    args: Vec<CowVal<'b, 'v>>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let [this, list] = super::take_args(args)?;
+    let this = super::arg::<CelString>(this.as_ref())?;
+    let mut items = super::iterable(list.as_ref())?.iter();
+    let mut args = Vec::new();
+    while let Some(item) = items.next() {
+        args.push(item);
+    }
+    match format_args(poller, this, &args) {
+        Ok(s) => Ok(CowVal::owned(CelString::from(s))),
+        Err(FormatError::Invalid(message)) => {
+            Err(ExecutionError::function_error("format", message))
+        }
+        Err(FormatError::Aborted(error)) => Err(error),
     }
 }
 
 /// `format` with each clause replaced by its argument, in order. Arguments
 /// left over are ignored.
-fn format_args(format: &str, args: &[&dyn Val]) -> Result<String, String> {
-    let mut out = String::with_capacity(format.len());
+fn format_args(
+    poller: &mut Poller<'_>,
+    format: &str,
+    args: &[&dyn Val],
+) -> Result<String, FormatError> {
+    let mut out = Output::with_capacity(poller, "format", format.len())?;
     let mut rest = format;
     let mut next_arg = 0;
     while let Some(at) = rest.find('%') {
-        out.push_str(&rest[..at]);
+        out.push(&rest[..at])?;
         rest = &rest[at + 1..];
         if let Some(after) = rest.strip_prefix('%') {
-            out.push('%');
+            out.push("%")?;
             rest = after;
             continue;
         }
@@ -55,20 +97,18 @@ fn format_args(format: &str, args: &[&dyn Val]) -> Result<String, String> {
             .get(next_arg)
             .ok_or_else(|| format!("index {next_arg} out of range"))?;
         if rest.is_empty() {
-            return Err("unexpected end of string".to_owned());
+            return Err("unexpected end of string".to_owned().into());
         }
         let (clause, after) =
             Clause::parse(rest).map_err(|e| format!("could not parse formatting clause: {e}"))?;
-        out.push_str(
-            &clause
-                .format(*arg)
-                .map_err(|e| format!("error during formatting: {e}"))?,
-        );
+        clause
+            .format(&mut out, *arg)
+            .map_err(|e| e.within("error during formatting"))?;
         rest = after;
         next_arg += 1;
     }
-    out.push_str(rest);
-    Ok(out)
+    out.push(rest)?;
+    Ok(out.into_string())
 }
 
 /// A clause's conversion, with its precision for those that use it.
@@ -105,42 +145,65 @@ impl Clause {
         Ok((parsed, chars.as_str()))
     }
 
-    fn format(self, val: &dyn Val) -> Result<String, String> {
+    /// Adds `val` to `out`, as this clause has it.
+    fn format(self, out: &mut Output<'_, '_>, val: &dyn Val) -> Result<(), FormatError> {
         let arg = Arg::of(val);
-        let formatted = match self {
-            Self::String => return string(val),
+        match self {
+            Self::String => return string(out, val),
             Self::Decimal => match arg {
-                Arg::Int(i) => Some(i.to_string()),
-                Arg::UInt(u) => Some(u.to_string()),
-                Arg::Double(d) => Some(double(d)),
-                _ => None,
+                Arg::Int(i) => return Ok(out.write_fmt(format_args!("{i}"))?),
+                Arg::UInt(u) => return Ok(out.write_fmt(format_args!("{u}"))?),
+                Arg::Double(d) => return Ok(write_double(out, d)?),
+                _ => {}
             },
-            Self::Fixed(precision) => as_double(&arg)
-                .map(|d| non_finite(d).map_or_else(|| format!("{d:.precision$}"), str::to_owned)),
-            Self::Scientific(precision) => as_double(&arg)
-                .map(|d| non_finite(d).map_or_else(|| scientific(d, precision), str::to_owned)),
+            Self::Fixed(precision) => {
+                if let Some(d) = as_double(&arg) {
+                    match non_finite(d) {
+                        Some(name) => out.push(name)?,
+                        None => out.write_fmt(format_args!("{d:.precision$}"))?,
+                    }
+                    return Ok(());
+                }
+            }
+            Self::Scientific(precision) => {
+                if let Some(d) = as_double(&arg) {
+                    match non_finite(d) {
+                        Some(name) => out.push(name)?,
+                        None => out.push(&scientific(d, precision))?,
+                    }
+                    return Ok(());
+                }
+            }
             Self::Binary => match arg {
-                Arg::Bool(b) => Some(u8::from(b).to_string()),
-                Arg::Int(i) => Some(format!("{}{:b}", sign(i), i.unsigned_abs())),
-                Arg::UInt(u) => Some(format!("{u:b}")),
-                _ => None,
+                Arg::Bool(b) => return Ok(out.push(if b { "1" } else { "0" })?),
+                Arg::Int(i) => {
+                    return Ok(out.write_fmt(format_args!("{}{:b}", sign(i), i.unsigned_abs()))?)
+                }
+                Arg::UInt(u) => return Ok(out.write_fmt(format_args!("{u:b}"))?),
+                _ => {}
             },
             Self::Hex { upper } => match arg {
-                Arg::Int(i) if upper => Some(format!("{}{:X}", sign(i), i.unsigned_abs())),
-                Arg::Int(i) => Some(format!("{}{:x}", sign(i), i.unsigned_abs())),
-                Arg::UInt(u) if upper => Some(format!("{u:X}")),
-                Arg::UInt(u) => Some(format!("{u:x}")),
-                Arg::String(s) => Some(hex(s.as_bytes(), upper)),
-                Arg::Bytes(b) => Some(hex(b, upper)),
-                _ => None,
+                Arg::Int(i) if upper => {
+                    return Ok(out.write_fmt(format_args!("{}{:X}", sign(i), i.unsigned_abs()))?)
+                }
+                Arg::Int(i) => {
+                    return Ok(out.write_fmt(format_args!("{}{:x}", sign(i), i.unsigned_abs()))?)
+                }
+                Arg::UInt(u) if upper => return Ok(out.write_fmt(format_args!("{u:X}"))?),
+                Arg::UInt(u) => return Ok(out.write_fmt(format_args!("{u:x}"))?),
+                Arg::String(s) => return Ok(hex(out, s.as_bytes(), upper)?),
+                Arg::Bytes(b) => return Ok(hex(out, b, upper)?),
+                _ => {}
             },
             Self::Octal => match arg {
-                Arg::Int(i) => Some(format!("{}{:o}", sign(i), i.unsigned_abs())),
-                Arg::UInt(u) => Some(format!("{u:o}")),
-                _ => None,
+                Arg::Int(i) => {
+                    return Ok(out.write_fmt(format_args!("{}{:o}", sign(i), i.unsigned_abs()))?)
+                }
+                Arg::UInt(u) => return Ok(out.write_fmt(format_args!("{u:o}"))?),
+                _ => {}
             },
-        };
-        formatted.ok_or_else(|| self.type_error(val))
+        }
+        Err(self.type_error(val).into())
     }
 
     fn type_error(self, val: &dyn Val) -> String {
@@ -230,46 +293,65 @@ impl<'b, 'v> Arg<'b, 'v> {
 
 /// `%s`: any value but a message or an opaque one, lists and maps included
 /// as long as what they hold is.
-fn string(val: &dyn Val) -> Result<String, String> {
-    Ok(match Arg::of(val) {
-        Arg::Bool(b) => b.to_string(),
-        Arg::Int(i) => i.to_string(),
-        Arg::UInt(u) => u.to_string(),
-        Arg::Double(d) => double(d),
-        Arg::String(s) => s.to_owned(),
-        Arg::Bytes(b) => lossy_utf8(b),
+///
+/// What a map holds is copied once more for each map it is nested in, to sort
+/// its entries ahead of adding them to `out`.
+fn string(out: &mut Output<'_, '_>, val: &dyn Val) -> Result<(), FormatError> {
+    match Arg::of(val) {
+        Arg::Bool(b) => out.push(if b { "true" } else { "false" })?,
+        Arg::Int(i) => out.write_fmt(format_args!("{i}"))?,
+        Arg::UInt(u) => out.write_fmt(format_args!("{u}"))?,
+        Arg::Double(d) => write_double(out, d)?,
+        Arg::String(s) => out.push(s)?,
+        Arg::Bytes(b) => lossy_utf8(out, b)?,
         #[cfg(feature = "chrono")]
-        Arg::Duration(d) => format!("{}s", double(seconds(d))),
+        Arg::Duration(d) => {
+            write_double(out, seconds(d))?;
+            out.push("s")?;
+        }
         #[cfg(feature = "chrono")]
-        Arg::Timestamp(t) => t.to_rfc3339_nano(),
-        Arg::Null => "null".to_owned(),
-        Arg::Type(name) => name.to_owned(),
+        Arg::Timestamp(t) => out.push(&t.to_rfc3339_nano())?,
+        Arg::Null => out.push("null")?,
+        Arg::Type(name) => out.push(name)?,
         Arg::List(list) => {
             let mut items = list.iter();
-            let mut formatted = Vec::new();
+            out.push("[")?;
+            let mut separator = "";
             while let Some(item) = items.next() {
-                formatted.push(string(item)?);
+                out.push(separator)?;
+                string(out, item)?;
+                separator = ", ";
             }
-            format!("[{}]", formatted.join(", "))
+            out.push("]")?;
         }
         Arg::Map(keys, values) => {
             let mut keys = keys.iter();
             let mut entries = Vec::new();
             while let Some(key) = keys.next() {
                 let value = values.get(key).map_err(|e| e.to_string())?;
-                entries.push((string(key)?, string(value.as_ref())?));
+                let mut formatted_key = out.scratch();
+                string(&mut formatted_key, key)?;
+                let formatted_key = formatted_key.into_string();
+                let mut formatted_value = out.scratch();
+                string(&mut formatted_value, value.as_ref())?;
+                entries.push((formatted_key, formatted_value.into_string()));
             }
             // By the formatted keys, as the spec has it, then values: keys of
             // different types can format alike.
             entries.sort();
-            let entries: Vec<String> = entries
-                .into_iter()
-                .map(|(key, value)| format!("{key}: {value}"))
-                .collect();
-            format!("{{{}}}", entries.join(", "))
+            out.push("{")?;
+            let mut separator = "";
+            for (key, value) in &entries {
+                for part in [separator, key, ": ", value] {
+                    out.push(part)?;
+                }
+                separator = ", ";
+            }
+            out.push("}")?;
         }
-        Arg::Other => return Err(string_type_error(val)),
-    })
+        Arg::Other => return Err(string_type_error(val).into()),
+    }
+    Ok(())
 }
 
 fn string_type_error(val: &dyn Val) -> String {
@@ -301,9 +383,12 @@ fn non_finite(d: f64) -> Option<&'static str> {
     }
 }
 
-/// `d` in the fewest digits that read back as `d`, without an exponent.
-fn double(d: f64) -> String {
-    non_finite(d).map_or_else(|| d.to_string(), str::to_owned)
+/// Writes `d` in the fewest digits that read back as `d`, without an exponent.
+fn write_double(out: &mut Output<'_, '_>, d: f64) -> Result<(), ExecutionError> {
+    match non_finite(d) {
+        Some(name) => out.push(name),
+        None => out.write_fmt(format_args!("{d}")),
+    }
 }
 
 /// `d` as `[-]d.ddde±dd`, `precision` digits after the point and at least
@@ -330,33 +415,41 @@ fn sign(i: i64) -> &'static str {
     }
 }
 
-/// Each byte as two hex digits.
-fn hex(bytes: &[u8], upper: bool) -> String {
-    bytes
-        .iter()
-        .map(|b| {
-            if upper {
-                format!("{b:02X}")
-            } else {
-                format!("{b:02x}")
-            }
-        })
-        .collect()
+/// Adds each of `bytes` to `out`, as two hex digits.
+fn hex(out: &mut Output<'_, '_>, bytes: &[u8], upper: bool) -> Result<(), ExecutionError> {
+    let digits = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    out.reserve(bytes.len().saturating_mul(2))?;
+    // Encode into a stack buffer in chunks so `out` polls in between without
+    // allocating an intermediate `String` per chunk.
+    let mut buf = [0u8; 8192];
+    for chunk in bytes.chunks(buf.len() / 2) {
+        for (i, &b) in chunk.iter().enumerate() {
+            buf[2 * i] = digits[usize::from(b >> 4)];
+            buf[2 * i + 1] = digits[usize::from(b & 0xf)];
+        }
+        let formatted =
+            std::str::from_utf8(&buf[..chunk.len() * 2]).expect("hex digits are valid ASCII");
+        out.push(formatted)?;
+    }
+    Ok(())
 }
 
-/// `bytes` as a string, as the spec has it: a run of invalid UTF-8
-/// sequences becomes a single U+FFFD.
-fn lossy_utf8(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
+/// Adds `bytes` to `out` as a string, as the spec has it: a run of invalid
+/// UTF-8 sequences becomes a single U+FFFD.
+fn lossy_utf8(out: &mut Output<'_, '_>, bytes: &[u8]) -> Result<(), ExecutionError> {
     for (i, chunk) in bytes.utf8_chunks().enumerate() {
-        out.push_str(chunk.valid());
+        out.push(chunk.valid())?;
         // Every chunk but the first follows an invalid sequence, which this
         // one's continues when nothing valid is between them.
         if !chunk.invalid().is_empty() && (i == 0 || !chunk.valid().is_empty()) {
-            out.push(char::REPLACEMENT_CHARACTER);
+            out.push("\u{fffd}")?;
         }
     }
-    out
+    Ok(())
 }
 
 /// `d` in seconds, as Go's `Duration.Seconds()` computes them.
@@ -367,7 +460,8 @@ fn seconds(d: &CelDuration) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{lossy_utf8, Clause};
+    use super::{Clause, Output};
+    use crate::runtime::Poller;
 
     #[test]
     fn clauses_parse_their_precision() {
@@ -397,6 +491,12 @@ mod tests {
 
     #[test]
     fn invalid_utf8_runs_become_one_replacement_character() {
+        let lossy_utf8 = |bytes: &[u8]| {
+            let mut poller = Poller::new(None);
+            let mut out = Output::with_capacity(&mut poller, "format", 0).unwrap();
+            super::lossy_utf8(&mut out, bytes).unwrap();
+            out.into_string()
+        };
         assert_eq!(lossy_utf8(b"xyz"), "xyz");
         assert_eq!(lossy_utf8(b"\xff\xfe"), "\u{fffd}");
         assert_eq!(lossy_utf8(b"a\xff\xfeb\xffc"), "a\u{fffd}b\u{fffd}c");

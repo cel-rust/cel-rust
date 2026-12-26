@@ -1794,6 +1794,7 @@ mod tests {
                 vec![string("aa"), string("a"), string("b"), int()],
                 "ba".into(),
             ),
+            ("format", true, vec![string("<%s>"), list()], "<a>".into()),
         ] {
             if !member {
                 assert!(env.find_overload(name, &args).is_some(), "{name}");

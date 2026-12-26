@@ -1222,6 +1222,12 @@ mod tests {
                 "s.replace('0', s, 300).size() == s.size() * 301 - 300",
                 true,
             ),
+            ("'%s'.format([nested]).size() == s.size() + 40 * 5", true),
+            (
+                "'%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x'.format(texts).size() \
+                 == 20 * 2 * texts[0].size()",
+                true,
+            ),
         ] {
             let (result, polls) = run_polled(u64::MAX, RuntimeOptions::default(), src);
             assert_eq!(result, Ok(expected.into()), "{src}");

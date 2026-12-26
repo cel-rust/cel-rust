@@ -79,13 +79,14 @@ impl Library for Strings {
         crate::add_member_overload!(env, fn substring: (CelString, CelInt) -> Result<CelString>)?;
         crate::add_member_overload!(env, fn substring_range: (CelString, CelInt, CelInt) -> Result<CelString>,
             name = "substring")?;
-        // By hand, as `join` is: `format` takes any `list`.
-        env.add_member_overload(
+        // By hand, as the macro would downcast the argument to a `CelList`:
+        // `format` takes any `list`.
+        env.add_interruptible_member_overload(
             "format",
             "string.format(list)",
             STRING_TYPE,
             vec![LIST_TYPE],
-            format::format,
+            interruptible!(format::format),
         )?;
         crate::add_overload!(env, fn quote: (CelString) -> CelString, name = "strings.quote")?;
         crate::add_member_overload!(env, fn reverse: (CelString) -> CelString)?;
