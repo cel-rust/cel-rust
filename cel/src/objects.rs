@@ -1,4 +1,4 @@
-use crate::common::ast::{operators, ComprehensionExpr, EntryExpr, Expr};
+use crate::common::ast::{operators, ComprehensionExpr, EntryExpr, Expr, ListExpr};
 use crate::common::traits::{self, Indexer};
 use crate::common::types::bool::Bool;
 use crate::common::types::map;
@@ -1497,9 +1497,10 @@ impl Value {
             }
             Expr::List(list_expr) => {
                 let mut list: Vec<Box<dyn Val + 'v>> = Vec::with_capacity(list_expr.elements.len());
+                let is_optional = optional_elements(list_expr);
                 for (idx, element) in list_expr.elements.iter().enumerate() {
                     let value = Value::resolve_in(element, ctx, frame)?;
-                    if list_expr.optional_indices.contains(&idx) {
+                    if is_optional.get(idx) == Some(&true) {
                         match unwrap_optional(value) {
                             Unwrapped::NotOptional(v) | Unwrapped::Some(v) => {
                                 list.push(v.into_owned())
@@ -2386,6 +2387,21 @@ fn into_optional<'b, 'v>(
     }
 }
 
+/// Whether each of the elements of `list` is optional, by index: nothing at all
+/// when none is.
+fn optional_elements(list: &ListExpr) -> Vec<bool> {
+    if list.optional_indices.is_empty() {
+        return Vec::new();
+    }
+    let mut is_optional = vec![false; list.elements.len()];
+    for &idx in &list.optional_indices {
+        if let Some(is_optional) = is_optional.get_mut(idx) {
+            *is_optional = true;
+        }
+    }
+    is_optional
+}
+
 /// Indexes `value` with `idx`: a borrowed container hands out a borrow of
 /// the element, an owned one moves the element out. `missing` is given `value`
 /// and returns the error when it cannot be indexed at all.
@@ -2663,12 +2679,28 @@ fn checked_op(
 
 #[cfg(test)]
 mod tests {
+    use super::optional_elements;
+    use crate::common::ast::{IdedExpr, ListExpr};
     use crate::common::traits::Sizer;
     use crate::common::types::{CelInt, Type, LIST_TYPE};
     use crate::common::value::{StaticVal, Val};
     use crate::{objects::Key, Context, Env, ExecutionError, Program, ResolveResult, Value};
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    /// The parser lists the indices in order, but anyone can make a [`ListExpr`].
+    #[test]
+    fn optional_elements_are_found_whatever_the_order_of_their_indices() {
+        let elements = vec![IdedExpr::default(); 3];
+        for (indices, expected) in [
+            (vec![], vec![]),
+            (vec![1], vec![false, true, false]),
+            (vec![2, 0, 2, 9], vec![true, false, true]),
+        ] {
+            let list = ListExpr::new_with_optionals(elements.clone(), indices);
+            assert_eq!(optional_elements(&list), expected);
+        }
+    }
 
     #[test]
     fn test_indexed_map_access() {
