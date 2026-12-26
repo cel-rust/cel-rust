@@ -384,7 +384,22 @@ impl Env {
         id: &str,
         args: impl Into<Signature>,
     ) -> Result<(), DeclarationError> {
-        self.declare_overload(name, id, false, args.into(), Op::Identity)
+        self.declare_overload(name, id, false, args.into(), Op::Forwarding(types::noop))
+    }
+
+    /// Adds a member function overload, as [`Env::add_member_overload`] does, that
+    /// hands back its target, an argument, or what one of them holds: the allocation
+    /// budget isn't charged for it again.
+    pub(crate) fn add_forwarding_member_overload(
+        &mut self,
+        name: &str,
+        id: &str,
+        target: Type,
+        args: impl Into<Signature>,
+        op: Function,
+    ) -> Result<(), DeclarationError> {
+        let signature = args.into().with_receiver(target);
+        self.declare_overload(name, id, true, signature, Op::Forwarding(op))
     }
 
     /// Adds an overload to `name`; for a member overload, `signature` starts

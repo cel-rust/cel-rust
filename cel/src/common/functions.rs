@@ -91,15 +91,16 @@ pub(crate) fn arg<'b, 'v, T: FromVal<'b, 'v> + Val>(
 }
 
 /// The implementation of an overload: a [`Function`], a closure, which holds
-/// what it captured, an [`Interruptible`] built-in, or the identity.
+/// what it captured, an [`Interruptible`] built-in, or one that only
+/// forwards what it's given.
 pub(crate) enum Op {
     Function(Function),
     Closure(Box<Closure>),
     LimitedClosure(Box<LimitedClosure>),
     Interruptible(Interruptible),
-    /// The identity: hands its argument straight back. It keeps a borrow borrowed,
-    /// and there's nothing new to account for.
-    Identity,
+    /// Hands back one of its arguments, or what one holds, as it got it: borrowed if
+    /// it was, and with nothing new to account for.
+    Forwarding(Function),
 }
 
 impl Op {
@@ -111,7 +112,7 @@ impl Op {
         limits: Limits<'_>,
         args: Vec<CowVal<'b, 'v>>,
     ) -> Result<CowVal<'b, 'v>, ExecutionError> {
-        if limits.has_allocation_budget() && !matches!(self, Op::Identity) {
+        if limits.has_allocation_budget() && !matches!(self, Op::Forwarding(_)) {
             let mut poller = limits.poller();
             let result = self.call_unaccounted(&mut poller, args);
             poller.settle(&result)?;
@@ -124,14 +125,14 @@ impl Op {
     fn call_unaccounted<'b, 'v>(
         &self,
         poller: &mut Poller<'_>,
-        mut args: Vec<CowVal<'b, 'v>>,
+        args: Vec<CowVal<'b, 'v>>,
     ) -> Result<CowVal<'b, 'v>, ExecutionError> {
         match self {
             Op::Function(op) => op(args),
             Op::Closure(op) => op(args),
             Op::LimitedClosure(op) => op(poller, args),
             Op::Interruptible(op) => (op.polled)(poller, args),
-            Op::Identity => Ok(args.swap_remove(0)),
+            Op::Forwarding(op) => op(args),
         }
     }
 
@@ -139,9 +140,8 @@ impl Op {
     /// closure.
     pub(crate) fn as_function(&self) -> Option<Function> {
         match self {
-            Op::Function(op) => Some(*op),
+            Op::Function(op) | Op::Forwarding(op) => Some(*op),
             Op::Interruptible(op) => Some(op.plain),
-            Op::Identity => Some(super::types::noop),
             Op::Closure(_) | Op::LimitedClosure(_) => None,
         }
     }
