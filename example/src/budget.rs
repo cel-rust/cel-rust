@@ -8,8 +8,10 @@
 //! The budget is *runtime policy*, so it is configured on the [`Env`] through
 //! [`RuntimeOptions`], and it counts comprehension iterations (`all`, `exists`,
 //! `map`, `filter`, ...): one per element visited, nested comprehensions
-//! included. Everything else an expression does is free. When an evaluation
-//! goes over, it fails with [`ExecutionError::IterationBudgetExceeded`].
+//! included. Everything else an expression does is free, the work of the
+//! functions it calls included: see the `interrupt` example to bound that too.
+//! When an evaluation goes over, it fails with
+//! [`ExecutionError::IterationBudgetExceeded`].
 //!
 //! Run with `cargo run -p example --bin example-budget`.
 use cel::{Context, Env, ExecutionError, ResolveResult, RuntimeOptions};
@@ -126,10 +128,10 @@ fn main() {
     // 7. The budget composes with the interrupt poll frequency.
     //
     // `RuntimeOptions` is a builder. Besides the budget, it sets how often an
-    // interrupt handle (see the `interrupt` example) is polled: every iteration
-    // by default, which is precise but not free for a handle that is expensive
-    // to ask. Polling every 100th iteration is 100 times fewer calls, and has
-    // no effect on the budget, which stays exact.
+    // interrupt handle (see the `interrupt` example) is polled: at every step,
+    // iterations and function calls alike, by default, which is precise but not
+    // free for a handle that is expensive to ask. Polling every 100th step is
+    // 100 times fewer calls, and has no effect on the budget, which stays exact.
     let options = RuntimeOptions::default()
         .with_max_iterations(2_000)
         .with_interrupt_check_frequency(100);
@@ -157,8 +159,9 @@ fn main() {
         run(&env, &mut context, "list.all(x, x > 0)", 1_000),
         Ok(true.into())
     );
-    assert_eq!(polls.load(Ordering::Relaxed), 10);
-    println!("poll frequency: 1000 iterations, handle polled 10 times");
+    // Once as evaluation starts, whatever the frequency, then 10 times.
+    assert_eq!(polls.load(Ordering::Relaxed), 1 + 10);
+    println!("poll frequency: 1000 iterations, handle polled 11 times");
     assert_eq!(
         run(&env, &mut context, "list.all(x, x > 0)", 2_001),
         exceeded(2_000)

@@ -5,11 +5,15 @@
 //! Indices are in code points, not bytes, as in the rest of CEL.
 
 mod format;
+mod output;
 
-use super::{arg, iterable};
-use crate::common::types::{CelInt, CelList, CelString, LIST_TYPE, STRING_TYPE};
+use super::{arg, iterable, take_args};
+use crate::common::functions::interruptible;
+use crate::common::types::{CelInt, CelList, CelString, INT_TYPE, LIST_TYPE, STRING_TYPE};
 use crate::common::value::{CowVal, Val};
+use crate::runtime::Poller;
 use crate::{DeclarationError, Env, ExecutionError, Library};
+use output::Output;
 
 /// Adds the strings extension library to `env`: [`Strings`], with its default
 /// settings.
@@ -36,35 +40,53 @@ impl Library for Strings {
         crate::add_member_overload!(env, fn last_index_of: (CelString, CelString) -> CelInt)?;
         crate::add_member_overload!(env, fn last_index_of_offset: (CelString, CelString, CelInt) -> Result<CelInt>,
             name = "lastIndexOf")?;
-        // Registered by hand, as the macro would downcast the receiver to a
-        // `CelList`: `join` takes any `list`, like the stdlib's list overloads.
-        env.add_member_overload("join", "list.join()", LIST_TYPE, vec![], join)?;
-        env.add_member_overload(
+        // `join` takes any `list`, not only a `CelList`, like the stdlib's list
+        // overloads.
+        env.add_interruptible_member_overload(
+            "join",
+            "list.join()",
+            LIST_TYPE,
+            vec![],
+            interruptible!(join),
+        )?;
+        env.add_interruptible_member_overload(
             "join",
             "list.join(string)",
             LIST_TYPE,
             vec![STRING_TYPE],
-            join_sep,
+            interruptible!(join_sep),
         )?;
         crate::add_member_overload!(env, fn lower_ascii: (CelString) -> CelString)?;
         crate::add_member_overload!(env, fn upper_ascii: (CelString) -> CelString)?;
         crate::add_member_overload!(env, fn trim: (CelString) -> CelString)?;
-        crate::add_member_overload!(env, fn replace: (CelString, CelString, CelString) -> CelString)?;
-        crate::add_member_overload!(env, fn replace_n: (CelString, CelString, CelString, CelInt) -> CelString,
-            name = "replace")?;
+        env.add_interruptible_member_overload(
+            "replace",
+            "string.replace(string,string)",
+            STRING_TYPE,
+            vec![STRING_TYPE, STRING_TYPE],
+            interruptible!(replace),
+        )?;
+        env.add_interruptible_member_overload(
+            "replace",
+            "string.replace(string,string,int)",
+            STRING_TYPE,
+            vec![STRING_TYPE, STRING_TYPE, INT_TYPE],
+            interruptible!(replace_n),
+        )?;
         crate::add_member_overload!(env, fn split: (CelString, CelString) -> CelList)?;
         crate::add_member_overload!(env, fn split_n: (CelString, CelString, CelInt) -> CelList,
             name = "split")?;
         crate::add_member_overload!(env, fn substring: (CelString, CelInt) -> Result<CelString>)?;
         crate::add_member_overload!(env, fn substring_range: (CelString, CelInt, CelInt) -> Result<CelString>,
             name = "substring")?;
-        // By hand, as `join` is: `format` takes any `list`.
-        env.add_member_overload(
+        // By hand, as the macro would downcast the argument to a `CelList`:
+        // `format` takes any `list`.
+        env.add_interruptible_member_overload(
             "format",
             "string.format(list)",
             STRING_TYPE,
             vec![LIST_TYPE],
-            format::format,
+            interruptible!(format::format),
         )?;
         crate::add_overload!(env, fn quote: (CelString) -> CelString, name = "strings.quote")?;
         crate::add_member_overload!(env, fn reverse: (CelString) -> CelString)?;
@@ -90,36 +112,41 @@ fn char_at(this: &CelString<'_>, idx: &CelInt) -> Result<CelString<'static>, Exe
         .into())
 }
 
-/// The code-point index of the first occurrence of `needle` in `runes`, at or
-/// after `offset`.
-fn find_runes(runes: &[char], needle: &[char], offset: usize) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(offset);
-    }
-    runes[offset..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|i| i + offset)
+/// The byte index of the code point at index `idx` of `s`, or its length when
+/// `s` is no longer than that.
+fn byte_index(s: &str, idx: usize) -> usize {
+    s.char_indices().nth(idx).map_or(s.len(), |(at, _)| at)
 }
 
-/// The code-point index of the last occurrence of `needle` in `runes` that
-/// starts at or before `offset`.
-fn rfind_runes(runes: &[char], needle: &[char], offset: usize) -> Option<usize> {
-    if needle.len() > runes.len() {
-        return None;
+/// The code-point index of the first occurrence of `needle` in `s`, at or
+/// after `offset`.
+fn find_from(s: &str, needle: &str, offset: usize) -> Option<usize> {
+    // `str::find`, as `str::rfind` below, takes a time linear in the lengths of
+    // both strings: comparing `needle` at every index takes their product.
+    let tail = &s[byte_index(s, offset)..];
+    tail.find(needle)
+        .map(|at| offset + tail[..at].chars().count())
+}
+
+/// The code-point index of the last occurrence of `needle` in `s` that starts
+/// at or before `offset`.
+fn rfind_from(s: &str, needle: &str, offset: usize) -> Option<usize> {
+    // Where an occurrence starting at `offset` would end. None ends within a
+    // code point: that's then as good as the end of the previous one.
+    let mut end = s.len().min(byte_index(s, offset) + needle.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
     }
-    let last = offset.min(runes.len() - needle.len());
-    (0..=last)
-        .rev()
-        .find(|&i| runes[i..i + needle.len()] == *needle)
+    s[..end].rfind(needle).map(|at| s[..at].chars().count())
+}
+
+/// An index as `indexOf` and `lastIndexOf` return it: -1 for `None`.
+fn index_or_minus_one(idx: Option<usize>) -> CelInt {
+    idx.map_or(-1, |idx| idx as i64).into()
 }
 
 fn index_of(this: &CelString<'_>, needle: &CelString<'_>) -> CelInt {
-    let runes: Vec<char> = this.chars().collect();
-    let needle: Vec<char> = needle.chars().collect();
-    find_runes(&runes, &needle, 0)
-        .map_or(-1, |i| i as i64)
-        .into()
+    index_or_minus_one(find_from(this, needle, 0))
 }
 
 fn index_of_offset(
@@ -128,28 +155,24 @@ fn index_of_offset(
     offset: &CelInt,
 ) -> Result<CelInt, ExecutionError> {
     let offset = *offset.inner();
-    let runes: Vec<char> = this.chars().collect();
+    let len = this.chars().count() as i64;
     if offset < 0 {
         return Err(out_of_range("indexOf", offset));
     }
     if needle.is_empty() {
-        return Ok(offset.min(runes.len() as i64).into());
+        return Ok(offset.min(len).into());
     }
-    if offset >= runes.len() as i64 {
+    if offset >= len {
         return Err(out_of_range("indexOf", offset));
     }
-    let needle: Vec<char> = needle.chars().collect();
-    Ok(find_runes(&runes, &needle, offset as usize)
-        .map_or(-1, |i| i as i64)
-        .into())
+    Ok(index_or_minus_one(find_from(this, needle, offset as usize)))
 }
 
 fn last_index_of(this: &CelString<'_>, needle: &CelString<'_>) -> CelInt {
-    let runes: Vec<char> = this.chars().collect();
-    let needle: Vec<char> = needle.chars().collect();
-    rfind_runes(&runes, &needle, runes.len())
-        .map_or(-1, |i| i as i64)
-        .into()
+    index_or_minus_one(
+        this.rfind(needle.inner())
+            .map(|at| this[..at].chars().count()),
+    )
 }
 
 fn last_index_of_offset(
@@ -158,44 +181,73 @@ fn last_index_of_offset(
     offset: &CelInt,
 ) -> Result<CelInt, ExecutionError> {
     let offset = *offset.inner();
-    let runes: Vec<char> = this.chars().collect();
+    let len = this.chars().count() as i64;
     if offset < 0 {
         return Err(out_of_range("lastIndexOf", offset));
     }
     if needle.is_empty() {
-        return Ok(offset.min(runes.len() as i64).into());
+        return Ok(offset.min(len).into());
     }
-    if offset >= runes.len() as i64 {
+    if offset >= len {
         return Err(out_of_range("lastIndexOf", offset));
     }
-    let needle: Vec<char> = needle.chars().collect();
-    Ok(rfind_runes(&runes, &needle, offset as usize)
-        .map_or(-1, |i| i as i64)
-        .into())
+    Ok(index_or_minus_one(rfind_from(
+        this,
+        needle,
+        offset as usize,
+    )))
 }
 
-fn join<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
-    match args.as_slice() {
-        [list] => join_with(list.as_ref(), ""),
-        _ => Err(ExecutionError::invalid_argument_count(1, args.len())),
-    }
+fn join<'b, 'v>(
+    poller: &mut Poller<'_>,
+    args: Vec<CowVal<'b, 'v>>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let [list] = take_args(args)?;
+    join_with(poller, list.as_ref(), "")
 }
 
-fn join_sep<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
-    match args.as_slice() {
-        [list, sep] => join_with(list.as_ref(), arg::<CelString>(sep.as_ref())?.inner()),
-        _ => Err(ExecutionError::invalid_argument_count(2, args.len())),
-    }
+fn join_sep<'b, 'v>(
+    poller: &mut Poller<'_>,
+    args: Vec<CowVal<'b, 'v>>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let [list, sep] = take_args(args)?;
+    join_with(
+        poller,
+        list.as_ref(),
+        arg::<CelString>(sep.as_ref())?.inner(),
+    )
 }
 
 /// Concatenates the strings of any iterable `list`, `sep` between each.
-fn join_with<'b, 'v>(list: &dyn Val, sep: &str) -> Result<CowVal<'b, 'v>, ExecutionError> {
+fn join_with<'b, 'v>(
+    poller: &mut Poller<'_>,
+    list: &dyn Val,
+    sep: &str,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
     let mut items = iterable(list)?.iter();
     let mut parts = Vec::new();
     while let Some(item) = items.next() {
         parts.push(arg::<CelString>(item)?.inner());
     }
-    Ok(CowVal::owned(CelString::from(parts.join(sep))))
+    if !poller.has_interrupt() {
+        return Ok(CowVal::owned(CelString::from(parts.join(sep))));
+    }
+    let Some((first, rest)) = parts.split_first() else {
+        return Ok(CowVal::owned(CelString::from("")));
+    };
+    // For going over the list, above and below.
+    poller.advance(parts.len())?;
+    let len = parts
+        .iter()
+        .map(|part| part.len())
+        .fold(rest.len().saturating_mul(sep.len()), usize::saturating_add);
+    let mut joined = Output::with_capacity(poller, "join", len)?;
+    joined.push(first)?;
+    for part in rest {
+        joined.push(sep)?;
+        joined.push(part)?;
+    }
+    Ok(CowVal::owned(CelString::from(joined.into_string())))
 }
 
 fn lower_ascii(this: &CelString<'_>) -> CelString<'static> {
@@ -210,21 +262,63 @@ fn trim(this: &CelString<'_>) -> CelString<'static> {
     this.trim().to_owned().into()
 }
 
-fn replace(this: &CelString<'_>, from: &CelString<'_>, to: &CelString<'_>) -> CelString<'static> {
-    this.replace(from.inner(), to.inner()).into()
+fn replace<'b, 'v>(
+    poller: &mut Poller<'_>,
+    args: Vec<CowVal<'b, 'v>>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let [this, from, to] = take_args(args)?;
+    replace_first(
+        poller,
+        arg(this.as_ref())?,
+        arg(from.as_ref())?,
+        arg(to.as_ref())?,
+        None,
+    )
 }
 
 /// Replaces the first `n` occurrences, or all of them when `n` is negative.
-fn replace_n(
+fn replace_n<'b, 'v>(
+    poller: &mut Poller<'_>,
+    args: Vec<CowVal<'b, 'v>>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let [this, from, to, n] = take_args(args)?;
+    replace_first(
+        poller,
+        arg(this.as_ref())?,
+        arg(from.as_ref())?,
+        arg(to.as_ref())?,
+        usize::try_from(*arg::<CelInt>(n.as_ref())?.inner()).ok(),
+    )
+}
+
+/// `this` with the first `n` occurrences of `from` replaced by `to`, or all of
+/// them when `n` is `None`.
+fn replace_first<'b, 'v>(
+    poller: &mut Poller<'_>,
     this: &CelString<'_>,
     from: &CelString<'_>,
     to: &CelString<'_>,
-    n: &CelInt,
-) -> CelString<'static> {
-    match usize::try_from(*n.inner()) {
-        Ok(n) => this.replacen(from.inner(), to.inner(), n).into(),
-        Err(_) => replace(this, from, to),
-    }
+    n: Option<usize>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let (from, to) = (from.inner(), to.inner());
+    let replaced = if !poller.has_interrupt() || to.len() <= from.len() {
+        // There's no need to step through a result that can't outgrow `this`.
+        match n {
+            Some(n) => this.replacen(from, to, n),
+            None => this.replace(from, to),
+        }
+    } else {
+        let mut replaced = Output::with_capacity(poller, "replace", this.len())?;
+        let mut rest_at = 0;
+        for (at, _) in this.match_indices(from).take(n.unwrap_or(usize::MAX)) {
+            replaced.push(&this[rest_at..at])?;
+            replaced.push(to)?;
+            rest_at = at + from.len();
+        }
+        replaced.push(&this[rest_at..])?;
+        replaced.into_string()
+    };
+    Ok(CowVal::owned(CelString::from(replaced)))
 }
 
 fn split(this: &CelString<'_>, sep: &CelString<'_>) -> CelList<'static> {
@@ -406,6 +500,34 @@ mod tests {
         assert_error("'abc'.indexOf('', -1)", "index out of range: -1");
     }
 
+    /// Against every index tried in turn, in code points of one to four bytes.
+    #[test]
+    fn finds_what_a_naive_search_does() {
+        let runes = |s: &str| s.chars().collect::<Vec<_>>();
+        for s in ["", "a", "aaaa", "abab", "éaé", "aéaéa", "日a日日", "😀é😀é"] {
+            for needle in [
+                "", "a", "aa", "aba", "é", "éa", "日", "日日", "é😀", "😀é", "aaaaa",
+            ] {
+                let (haystack, needle_runes) = (runes(s), runes(needle));
+                let starts: Vec<usize> = (0..=haystack.len())
+                    .filter(|&at| haystack[at..].starts_with(&needle_runes))
+                    .collect();
+                for offset in 0..=haystack.len() {
+                    assert_eq!(
+                        super::find_from(s, needle, offset),
+                        starts.iter().copied().find(|&at| at >= offset),
+                        "{needle:?} in {s:?} from {offset}"
+                    );
+                    assert_eq!(
+                        super::rfind_from(s, needle, offset),
+                        starts.iter().copied().rfind(|&at| at <= offset),
+                        "last {needle:?} in {s:?} from {offset}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn last_index_of() {
         assert_eval("'hello mellow'.lastIndexOf('')", 12);
@@ -449,6 +571,23 @@ mod tests {
     }
 
     #[test]
+    fn joins_what_std_does() {
+        let mut interruptible = context();
+        interruptible.set_interrupt(&|| false);
+        for mut ctx in [context(), interruptible] {
+            for list in [vec![], vec![""], vec!["é"], vec!["a", "", "日本"]] {
+                ctx.add_variable("list", list.clone()).unwrap();
+                assert_eq!(eval_in(&ctx, "list.join()"), Ok(list.concat().into()));
+                for sep in ["", "-", "日"] {
+                    ctx.add_variable("sep", sep).unwrap();
+                    let joined = Ok(list.join(sep).into());
+                    assert_eq!(eval_in(&ctx, "list.join(sep)"), joined, "{list:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ascii_casing() {
         assert_eval("'TacoCat'.lowerAscii()", "tacocat");
         assert_eval("'TacoCÆt Xii'.lowerAscii()", "tacocÆt xii");
@@ -471,6 +610,37 @@ mod tests {
         assert_eval("'hello hello'.replace('he', 'we', 0)", "hello hello");
         assert_eval("'hello hello'.replace('', '_')", "_h_e_l_l_o_ _h_e_l_l_o_");
         assert_eval("'hello hello'.replace('h', '')", "ello ello");
+    }
+
+    #[test]
+    fn replaces_what_std_does() {
+        replaces_what_std_does_in(context());
+        // With a handle to poll, it steps through the text itself.
+        let mut ctx = context();
+        ctx.set_interrupt(&|| false);
+        replaces_what_std_does_in(ctx);
+    }
+
+    fn replaces_what_std_does_in(mut ctx: Context) {
+        for this in ["", "a", "aaaa", "abab", "éaé", "日a日日"] {
+            for from in ["", "a", "aa", "ab", "é", "日", "z"] {
+                for to in ["", "a", "日本"] {
+                    for (name, val) in [("this", this), ("from", from), ("to", to)] {
+                        ctx.add_variable(name, val).unwrap();
+                    }
+                    let all = Ok(this.replace(from, to).into());
+                    assert_eq!(eval_in(&ctx, "this.replace(from, to)"), all);
+                    assert_eq!(eval_in(&ctx, "this.replace(from, to, -1)"), all);
+                    for n in 0..4 {
+                        assert_eq!(
+                            eval_in(&ctx, &format!("this.replace(from, to, {n})")),
+                            Ok(this.replacen(from, to, n).into()),
+                            "{n} of {from:?} by {to:?} in {this:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

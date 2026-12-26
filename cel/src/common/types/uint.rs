@@ -1,4 +1,5 @@
 use crate::common::traits::{Adder, Comparer, Divider, Modder, Multiplier, Subtractor, Zeroer};
+use crate::common::types::numeric::Number;
 use crate::common::types::{CelDouble, CelInt, CelString, Type};
 use crate::common::value::{CowVal, StaticVal, Val};
 use crate::{ExecutionError, Value};
@@ -90,9 +91,10 @@ impl Val for UInt {
     }
 
     fn equals(&self, other: &dyn Val) -> bool {
-        self.compare(other)
-            .map(|r| r == Ordering::Equal)
-            .unwrap_or(false)
+        match other.downcast_ref::<Self>() {
+            Some(other) => self.0 == other.0,
+            None => Number::UInt(self.0).partial_cmp_val(other) == Some(Ordering::Equal),
+        }
     }
 
     fn clone_as_boxed<'v>(&self) -> Box<dyn Val + 'v>
@@ -144,22 +146,7 @@ impl Adder for UInt {
 
 impl Comparer for UInt {
     fn compare(&self, rhs: &dyn Val) -> Result<Ordering, ExecutionError> {
-        if let Some(rhs) = rhs.downcast_ref::<Self>() {
-            Ok(self.0.cmp(&rhs.0))
-        } else if let Some(rhs) = rhs.downcast_ref::<CelInt>() {
-            Ok(self
-                .0
-                .try_into()
-                .map(|a: i64| a.cmp(rhs.inner()))
-                // If the u64 doesn't fit into a i64 it must be greater than i64::MAX.
-                .unwrap_or(Ordering::Greater))
-        } else if let Some(rhs) = rhs.downcast_ref::<CelDouble>() {
-            Ok((*self.inner() as f64)
-                .partial_cmp(rhs.inner())
-                .ok_or_else(|| ExecutionError::values_not_comparable(self, rhs))?)
-        } else {
-            Err(ExecutionError::values_not_comparable(self, rhs))
-        }
+        Number::UInt(self.0).compare_val(self, rhs)
     }
 }
 

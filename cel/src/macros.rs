@@ -1045,12 +1045,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            wrapper.call(vec![string_arg()]).err(),
+            wrapper
+                .call(crate::runtime::Limits::default(), vec![string_arg()])
+                .err(),
             Some(ExecutionError::invalid_argument_count(2, 1)),
         );
         let int: Box<dyn Val> = Box::new(CelInt::from(1));
         assert_eq!(
-            wrapper.call(vec![CowVal::Owned(int), string_arg()]).err(),
+            wrapper
+                .call(
+                    crate::runtime::Limits::default(),
+                    vec![CowVal::Owned(int), string_arg()]
+                )
+                .err(),
             Some(unexpected(
                 types::INT_TYPE.name(),
                 types::STRING_TYPE.name()

@@ -1,11 +1,13 @@
-use crate::common::ast::{operators, ComprehensionExpr, EntryExpr, Expr};
+use crate::common::ast::{operators, ComprehensionExpr, EntryExpr, Expr, ListExpr};
 use crate::common::traits::{self, Indexer};
 use crate::common::types::bool::Bool;
 use crate::common::types::map;
+use crate::common::types::numeric::Number;
 use crate::common::types::optional::{unwrap_optional, Unwrapped};
 use crate::common::types::*;
 use crate::common::value::{BuiltinRef, CowVal, FromVal, StaticVal, Val};
 use crate::context::Context;
+use crate::runtime::Limits;
 use crate::{ExecutionError, Expression, FunctionContext};
 #[cfg(feature = "chrono")]
 use chrono::TimeZone;
@@ -1003,12 +1005,33 @@ impl TryFrom<Value> for Box<dyn Val> {
     }
 }
 
+/// Evaluates both operands of a binary operator, left to right, then
+/// [polls](Limits::poll_pair) ahead of the pass over them that it may take.
+/// Returns from the function it's used in when either fails.
+///
+/// `lhs` and `rhs` borrow from the operands' `Result`s. Moving the operands out
+/// with `?`, ahead of polling, makes copies: `==` on two ints then takes about a
+/// quarter longer.
+macro_rules! resolve_operands {
+    (let $lhs:ident, $rhs:ident = $args:expr, $ctx:expr, $eval:expr) => {
+        let $lhs = Value::resolve_in(&$args[0], $ctx, $eval);
+        let Ok($lhs) = &$lhs else { return $lhs };
+        let $rhs = Value::resolve_in(&$args[1], $ctx, $eval);
+        let Ok($rhs) = &$rhs else { return $rhs };
+        $eval.limits.poll_pair($lhs, $rhs)?;
+    };
+}
+
 impl Value {
     pub fn resolve_all(expr: &[Expression], ctx: &Context) -> ResolveResult {
         Self::with_frame(ctx, |ctx| {
+            let limits = Limits::new(ctx.frame());
             let mut res = Vec::with_capacity(expr.len());
             for expr in expr {
-                res.push(Self::resolve_val(expr, ctx)?.as_ref().try_into()?);
+                let value = Self::resolve_val(expr, ctx)?;
+                // Making a `Value` of it copies it, even when it's owned.
+                limits.poll_val(&value)?;
+                res.push(value.as_ref().try_into()?);
             }
             Ok(Value::List(res.into()))
         })
@@ -1038,11 +1061,10 @@ impl Value {
             return f(ctx);
         }
         let framed = ctx.new_frame_scope();
+        let frame = framed.frame().expect("frame scope carries a frame");
+        frame.poll_now()?;
         let result = f(&framed);
-        framed
-            .frame()
-            .expect("frame scope carries a frame")
-            .finish(result)
+        frame.finish(result)
     }
 
     /// Evaluates `expr` against `ctx`.
@@ -1062,15 +1084,15 @@ impl Value {
         expr: &'e Expression,
         ctx: &'e Context<'p, 'v>,
     ) -> Result<CowVal<'e, 'v>, ExecutionError> {
-        Self::resolve_in(expr, ctx, None)
+        Self::resolve_in(expr, ctx, Eval::new(Limits::new(ctx.frame())))
     }
 
-    /// [`Value::resolve_val`], within the slots of `frame`, if any.
+    /// [`Value::resolve_val`], within the active evaluation state `eval`.
     #[inline(always)]
     fn resolve_in<'e, 'p, 'v>(
         expr: &'e Expression,
         ctx: &'e Context<'p, 'v>,
-        frame: Option<&'e BlockFrame<'e, 'v>>,
+        eval: Eval<'e, 'v>,
     ) -> Result<CowVal<'e, 'v>, ExecutionError> {
         match &expr.expr {
             Expr::Literal(literal) => Ok(literal.to_val()),
@@ -1100,20 +1122,20 @@ impl Value {
                         slots: &slots.elements,
                         values: &values,
                         scope: ctx,
+                        limits: eval.limits,
                         visible: slots.elements.len(),
-                        parent: frame,
+                        parent: eval.block,
                     };
-                    return Ok(CowVal::Owned(
-                        Value::resolve_in(body, ctx, Some(&block))?.into_owned(),
-                    ));
+                    let result = Value::resolve_in(body, ctx, eval.with_block(&block))?;
+                    return Ok(CowVal::Owned(eval.limits.into_owned(result)?));
                 }
                 // START OF SPECIAL CASES FOR operators::...
                 if call.args.len() == 3 && call.func_name == operators::CONDITIONAL {
-                    let cond = Value::resolve_in(&call.args[0], ctx, frame);
+                    let cond = Value::resolve_in(&call.args[0], ctx, eval);
                     return if try_bool(cond)? {
-                        Value::resolve_in(&call.args[1], ctx, frame)
+                        Value::resolve_in(&call.args[1], ctx, eval)
                     } else {
-                        Value::resolve_in(&call.args[2], ctx, frame)
+                        Value::resolve_in(&call.args[2], ctx, eval)
                     };
                 }
                 if call.args.len() == 2 {
@@ -1121,11 +1143,12 @@ impl Value {
                         operators::LOGICAL_OR => {
                             // A fatal error on the left is only looked for once
                             // the left is known not to be `Ok`.
-                            return match try_bool(Value::resolve_in(&call.args[0], ctx, frame)) {
+                            return match try_bool(Value::resolve_in(&call.args[0], ctx, eval)) {
                                 Ok(true) => Ok(bool(true)),
                                 Err(e) if e.is_fatal() => Err(e),
                                 left => {
-                                    let right_value = Value::resolve_in(&call.args[1], ctx, frame)?;
+                                    eval.limits.poll_after_error(&left)?;
+                                    let right_value = Value::resolve_in(&call.args[1], ctx, eval)?;
                                     let right =
                                         right_value.downcast_ref::<CelBool>().map(|b| *b.inner());
                                     match (left, right) {
@@ -1143,11 +1166,12 @@ impl Value {
                         operators::LOGICAL_AND => {
                             // A fatal error on the left is only looked for once
                             // the left is known not to be `Ok`.
-                            return match try_bool(Value::resolve_in(&call.args[0], ctx, frame)) {
+                            return match try_bool(Value::resolve_in(&call.args[0], ctx, eval)) {
                                 Ok(false) => Ok(bool(false)),
                                 Err(e) if e.is_fatal() => Err(e),
                                 left => {
-                                    let right_value = Value::resolve_in(&call.args[1], ctx, frame)?;
+                                    eval.limits.poll_after_error(&left)?;
+                                    let right_value = Value::resolve_in(&call.args[1], ctx, eval)?;
                                     let right =
                                         right_value.downcast_ref::<CelBool>().map(|b| *b.inner());
                                     match (left, right) {
@@ -1163,20 +1187,16 @@ impl Value {
                             };
                         }
                         operators::EQUALS => {
-                            return Ok(bool(
-                                Value::resolve_in(&call.args[0], ctx, frame)?
-                                    == Value::resolve_in(&call.args[1], ctx, frame)?,
-                            ))
+                            resolve_operands!(let lhs, rhs = call.args, ctx, eval);
+                            return Ok(bool(lhs == rhs));
                         }
                         operators::NOT_EQUALS => {
-                            return Ok(bool(
-                                Value::resolve_in(&call.args[0], ctx, frame)?
-                                    != Value::resolve_in(&call.args[1], ctx, frame)?,
-                            ))
+                            resolve_operands!(let lhs, rhs = call.args, ctx, eval);
+                            return Ok(bool(lhs != rhs));
                         }
                         operators::INDEX | operators::OPT_INDEX => {
                             let mut is_optional = call.func_name == operators::OPT_INDEX;
-                            let value = Value::resolve_in(&call.args[0], ctx, frame)?;
+                            let value = Value::resolve_in(&call.args[0], ctx, eval)?;
 
                             let value = match unwrap_optional(value) {
                                 Unwrapped::NotOptional(value) => value,
@@ -1187,7 +1207,9 @@ impl Value {
                                 Unwrapped::None => return Ok(CowVal::owned(CelOptional::none())),
                             };
 
-                            let index = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            let index = Value::resolve_in(&call.args[1], ctx, eval)?;
+                            // The key of a map is hashed, and compared.
+                            eval.limits.poll_val(&index)?;
                             let result =
                                 index_into(value, index.as_ref(), &call.func_name, |value| {
                                     ExecutionError::overload_for_values(
@@ -1197,14 +1219,14 @@ impl Value {
                                     )
                                 });
                             return if is_optional {
-                                into_optional(result)
+                                into_optional(eval.limits, result)
                             } else {
                                 result
                             };
                         }
                         operators::OPT_SELECT => {
-                            let operand = Value::resolve_in(&call.args[0], ctx, frame)?;
-                            let field_literal = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            let operand = Value::resolve_in(&call.args[0], ctx, eval)?;
+                            let field_literal = Value::resolve_in(&call.args[1], ctx, eval)?;
                             let field = match field_literal.get_type().kind() {
                                 Kind::String => field_literal
                                     .downcast_ref::<CelString>()
@@ -1225,7 +1247,7 @@ impl Value {
                                 Unwrapped::NotOptional(v) | Unwrapped::Some(v) => v,
                                 Unwrapped::None => return Ok(CowVal::owned(CelOptional::none())),
                             };
-                            return select_optional(target, field, "_?._", |value| {
+                            return select_optional(eval.limits, target, field, "_?._", |value| {
                                 ExecutionError::overload_for_values("_?._", [value, field], false)
                             });
                         }
@@ -1233,8 +1255,7 @@ impl Value {
 
                         // all below is NOT special in the interpreter
                         operators::ADD => {
-                            let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
-                            let rhs = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            resolve_operands!(let lhs, rhs = call.args, ctx, eval);
                             return Ok(CowVal::Owned(
                                 lhs.as_adder()
                                     .ok_or_else(|| {
@@ -1249,8 +1270,8 @@ impl Value {
                             ));
                         }
                         operators::SUBSTRACT => {
-                            let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
-                            let rhs = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            let lhs = Value::resolve_in(&call.args[0], ctx, eval)?;
+                            let rhs = Value::resolve_in(&call.args[1], ctx, eval)?;
                             return Ok(CowVal::Owned(
                                 lhs.as_subtractor()
                                     .ok_or_else(|| {
@@ -1265,8 +1286,8 @@ impl Value {
                             ));
                         }
                         operators::DIVIDE => {
-                            let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
-                            let rhs = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            let lhs = Value::resolve_in(&call.args[0], ctx, eval)?;
+                            let rhs = Value::resolve_in(&call.args[1], ctx, eval)?;
                             return Ok(CowVal::Owned(
                                 lhs.as_divider()
                                     .ok_or_else(|| {
@@ -1281,8 +1302,8 @@ impl Value {
                             ));
                         }
                         operators::MULTIPLY => {
-                            let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
-                            let rhs = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            let lhs = Value::resolve_in(&call.args[0], ctx, eval)?;
+                            let rhs = Value::resolve_in(&call.args[1], ctx, eval)?;
                             return Ok(CowVal::Owned(
                                 lhs.as_multiplier()
                                     .ok_or_else(|| {
@@ -1297,8 +1318,8 @@ impl Value {
                             ));
                         }
                         operators::MODULO => {
-                            let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
-                            let rhs = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            let lhs = Value::resolve_in(&call.args[0], ctx, eval)?;
+                            let rhs = Value::resolve_in(&call.args[1], ctx, eval)?;
                             return Ok(CowVal::Owned(
                                 lhs.as_modder()
                                     .ok_or_else(|| {
@@ -1313,40 +1334,35 @@ impl Value {
                             ));
                         }
                         operators::LESS => {
-                            let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
-                            let rhs = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            resolve_operands!(let lhs, rhs = call.args, ctx, eval);
                             return Ok(bool(
                                 compare_values(&call.func_name, lhs.as_ref(), rhs.as_ref())?
                                     == Some(Ordering::Less),
                             ));
                         }
                         operators::LESS_EQUALS => {
-                            let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
-                            let rhs = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            resolve_operands!(let lhs, rhs = call.args, ctx, eval);
                             return Ok(bool(matches!(
                                 compare_values(&call.func_name, lhs.as_ref(), rhs.as_ref())?,
                                 Some(Ordering::Less | Ordering::Equal)
                             )));
                         }
                         operators::GREATER => {
-                            let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
-                            let rhs = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            resolve_operands!(let lhs, rhs = call.args, ctx, eval);
                             return Ok(bool(
                                 compare_values(&call.func_name, lhs.as_ref(), rhs.as_ref())?
                                     == Some(Ordering::Greater),
                             ));
                         }
                         operators::GREATER_EQUALS => {
-                            let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
-                            let rhs = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            resolve_operands!(let lhs, rhs = call.args, ctx, eval);
                             return Ok(bool(matches!(
                                 compare_values(&call.func_name, lhs.as_ref(), rhs.as_ref())?,
                                 Some(Ordering::Greater | Ordering::Equal)
                             )));
                         }
                         operators::IN => {
-                            let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
-                            let rhs = Value::resolve_in(&call.args[1], ctx, frame)?;
+                            resolve_operands!(let lhs, rhs = call.args, ctx, eval);
                             let overload_error = || {
                                 ExecutionError::overload_for_values(
                                     &call.func_name,
@@ -1366,7 +1382,7 @@ impl Value {
                 if call.args.len() == 1 {
                     match call.func_name.as_str() {
                         operators::LOGICAL_NOT => {
-                            let expr = Value::resolve_in(&call.args[0], ctx, frame)?;
+                            let expr = Value::resolve_in(&call.args[0], ctx, eval)?;
                             let overload_error = ExecutionError::overload_for_values(
                                 &call.func_name,
                                 [expr.as_ref()],
@@ -1379,7 +1395,7 @@ impl Value {
                                 .map(|b| bool(b.into_inner()));
                         }
                         operators::NEGATE => {
-                            let val = Value::resolve_in(&call.args[0], ctx, frame)?;
+                            let val = Value::resolve_in(&call.args[0], ctx, eval)?;
                             let overload_error = ExecutionError::overload_for_values(
                                 &call.func_name,
                                 [val.as_ref()],
@@ -1393,10 +1409,10 @@ impl Value {
                             ));
                         }
                         operators::NOT_STRICTLY_FALSE => {
-                            return match try_bool(Value::resolve_in(&call.args[0], ctx, frame)) {
+                            return match try_bool(Value::resolve_in(&call.args[0], ctx, eval)) {
                                 Ok(b) => Ok(bool(b)),
                                 Err(e) if e.is_fatal() => Err(e),
-                                Err(_) => Ok(bool(true)),
+                                Err(_) => eval.limits.poll_past_error().map(|()| bool(true)),
                             };
                         }
                         _ => (),
@@ -1408,16 +1424,16 @@ impl Value {
                         let args: Result<Vec<CowVal<'e, 'v>>, ExecutionError> = call
                             .args
                             .iter()
-                            .map(|a| Value::resolve_in(a, ctx, frame))
+                            .map(|a| Value::resolve_in(a, ctx, eval))
                             .collect();
                         let name = ctx.resolve_function(&call.func_name);
-                        call_function(ctx, &name, &call.func_name, args?)
+                        call_function(ctx, eval.limits, &name, &call.func_name, args?)
                     }
                     Some(target_expr) => {
                         let args: Result<Vec<CowVal<'e, 'v>>, ExecutionError> = call
                             .args
                             .iter()
-                            .map(|a| Value::resolve_in(a, ctx, frame))
+                            .map(|a| Value::resolve_in(a, ctx, eval))
                             .collect();
                         let mut args = args?;
                         // As in cel-go, a call whose target spells a qualified
@@ -1427,12 +1443,13 @@ impl Value {
                         if let Some(name) =
                             ctx.resolve_qualified_function(target_expr, &call.func_name)
                         {
-                            return call_function(ctx, &name, &call.func_name, args);
+                            return call_function(ctx, eval.limits, &name, &call.func_name, args);
                         }
-                        let target = Value::resolve_in(target_expr, ctx, frame)?;
+                        let target = Value::resolve_in(target_expr, ctx, eval)?;
                         args.insert(0, target);
+                        eval.limits.poll()?;
                         if let Some(op) = ctx.env().find_op(&call.func_name, true, &args) {
-                            return op.call(args);
+                            return op.call(eval.limits, args);
                         }
                         let func = match ctx.get_function(&call.func_name) {
                             Some(func) => func,
@@ -1458,9 +1475,10 @@ impl Value {
                 }
             }
             Expr::Ident(name) => {
-                if let Some(slot) = frame
+                if let Some(slot) = eval
+                    .block
                     .zip(slot_index(name))
-                    .and_then(|(frame, index)| frame.get(index))
+                    .and_then(|(block, index)| block.get(index))
                 {
                     return slot;
                 }
@@ -1476,29 +1494,32 @@ impl Value {
                 };
                 // A slot isn't in the context: select from it as from any value
                 let name = name.filter(|segments| {
-                    !frame
+                    !eval
+                        .block
                         .zip(slot_index(segments[0]))
-                        .is_some_and(|(frame, index)| frame.has(index))
+                        .is_some_and(|(block, index)| block.has(index))
                 });
                 let Some(name) = name else {
-                    let left = Value::resolve_in(select.operand.deref(), ctx, frame)?;
-                    return select_field(left, &select.field, select.test);
+                    let left = Value::resolve_in(select.operand.deref(), ctx, eval)?;
+                    return select_field(eval.limits, left, &select.field, select.test);
                 };
                 let (mut value, fields) = ctx.resolve_qualified(&name)?;
                 for field in fields {
-                    value = select_field(value, field, false)?;
+                    value = select_field(eval.limits, value, field, false)?;
                 }
                 if select.test {
-                    select_field(value, &select.field, true)
+                    select_field(eval.limits, value, &select.field, true)
                 } else {
                     Ok(value)
                 }
             }
             Expr::List(list_expr) => {
                 let mut list: Vec<Box<dyn Val + 'v>> = Vec::with_capacity(list_expr.elements.len());
+                let is_optional = optional_elements(list_expr);
                 for (idx, element) in list_expr.elements.iter().enumerate() {
-                    let value = Value::resolve_in(element, ctx, frame)?;
-                    if list_expr.optional_indices.contains(&idx) {
+                    let value = Value::resolve_in(element, ctx, eval)?;
+                    eval.limits.poll_val(&value)?;
+                    if is_optional.get(idx) == Some(&true) {
                         match unwrap_optional(value) {
                             Unwrapped::NotOptional(v) | Unwrapped::Some(v) => {
                                 list.push(v.into_owned())
@@ -1519,8 +1540,12 @@ impl Value {
                         EntryExpr::StructField(_) => panic!("WAT?"),
                         EntryExpr::MapEntry(e) => (&e.key, &e.value, e.optional),
                     };
-                    let key: CelMapKey<'v> = Value::resolve_in(k, ctx, frame)?.try_into()?;
-                    let value = Value::resolve_in(v, ctx, frame)?;
+                    let key = Value::resolve_in(k, ctx, eval)?;
+                    // Copied here if it's borrowed, then hashed below.
+                    eval.limits.poll_val(&key)?;
+                    let key: CelMapKey<'v> = key.try_into()?;
+                    let value = Value::resolve_in(v, ctx, eval)?;
+                    eval.limits.poll_val(&value)?;
 
                     // An optional entry holding no value adds nothing, not even its key.
                     let value = if is_optional {
@@ -1542,14 +1567,17 @@ impl Value {
                 Ok(CowVal::owned(CelMap::from(map)))
             }
             Expr::Comprehension(comprehension) => {
-                let accu_init = Value::resolve_in(&comprehension.accu_init, ctx, frame)?;
-                let iter = Value::resolve_in(&comprehension.iter_range, ctx, frame)?;
+                let accu_init = Value::resolve_in(&comprehension.accu_init, ctx, eval)?;
+                let iter = Value::resolve_in(&comprehension.iter_range, ctx, eval)?;
+                // `cel.bind` is a comprehension that copies its variable, but
+                // never iterates.
+                eval.limits.poll_val(&accu_init)?;
                 Ok(CowVal::Owned(fold(
                     comprehension,
                     accu_init,
                     iter.as_ref(),
                     ctx,
-                    frame,
+                    eval,
                 )?))
             }
             Expr::Struct(strct) => {
@@ -1565,7 +1593,9 @@ impl Value {
                     match &entry.expr {
                         EntryExpr::StructField(expr) => {
                             let f = expr.field.clone();
-                            fields.insert(f, Value::resolve_in(&expr.value, ctx, frame)?);
+                            let value = Value::resolve_in(&expr.value, ctx, eval)?;
+                            eval.limits.poll_val(&value)?;
+                            fields.insert(f, value);
                         }
                         EntryExpr::MapEntry(entry) => {
                             return Err(ExecutionError::InternalError(format!(
@@ -1577,6 +1607,35 @@ impl Value {
                 Ok(CowVal::Owned(struct_type.new_value(fields)?))
             }
             Expr::Unspecified => panic!("Can't evaluate Unspecified Expr"),
+        }
+    }
+}
+
+/// Evaluation-local state passed alongside [`Context`]: the active `cel.@block`
+/// slots, if any, and the [`Limits`] handle resolved once at evaluation entry.
+#[derive(Clone, Copy)]
+struct Eval<'b, 'v> {
+    block: Option<&'b BlockFrame<'b, 'v>>,
+    limits: Limits<'b>,
+}
+
+impl<'b, 'v> Eval<'b, 'v> {
+    #[inline(always)]
+    fn new(limits: Limits<'b>) -> Self {
+        Self {
+            block: None,
+            limits,
+        }
+    }
+
+    #[inline(always)]
+    fn with_block<'c>(self, block: &'c BlockFrame<'c, 'v>) -> Eval<'c, 'v>
+    where
+        'b: 'c,
+    {
+        Eval {
+            block: Some(block),
+            limits: self.limits,
         }
     }
 }
@@ -1594,6 +1653,7 @@ struct BlockFrame<'b, 'v> {
     slots: &'b [Expression],
     values: &'b [Slot<'v>],
     scope: &'b Context<'b, 'v>,
+    limits: Limits<'b>,
     /// The slots from this one on can't be referenced from here: a slot sees
     /// only the ones before it.
     visible: usize,
@@ -1630,7 +1690,12 @@ impl<'b, 'v> BlockFrame<'b, 'v> {
                 visible: index,
                 ..*self
             };
-            Value::resolve_in(&self.slots[index], self.scope, Some(&view)).map(CowVal::into_owned)
+            let eval = Eval {
+                block: Some(&view),
+                limits: self.limits,
+            };
+            let value = Value::resolve_in(&self.slots[index], self.scope, eval)?;
+            self.limits.into_owned(value)
         });
         Some(match value {
             Ok(value) => Ok(CowVal::Borrowed(value.as_ref())),
@@ -1652,8 +1717,8 @@ fn compare_values(
     lhs: &dyn Val,
     rhs: &dyn Val,
 ) -> Result<Option<Ordering>, ExecutionError> {
-    if (is_nan(lhs) && is_number(rhs)) || (is_number(lhs) && is_nan(rhs)) {
-        return Ok(None);
+    if let (Some(lhs), Some(rhs)) = (Number::of(lhs), Number::of(rhs)) {
+        return Ok(lhs.partial_cmp(rhs));
     }
     let context = ExecutionError::overload_for_values(operator, [lhs, rhs], false);
     lhs.as_comparer()
@@ -1661,18 +1726,6 @@ fn compare_values(
         .and_then(|comparer| comparer.compare(rhs))
         .map(Some)
         .map_err(|error| error.with_overload_context(context))
-}
-
-fn is_nan(value: &dyn Val) -> bool {
-    value
-        .downcast_ref::<CelDouble>()
-        .is_some_and(|double| double.is_nan())
-}
-
-fn is_number(value: &dyn Val) -> bool {
-    value.downcast_ref::<CelDouble>().is_some()
-        || value.downcast_ref::<CelInt>().is_some()
-        || value.downcast_ref::<CelUInt>().is_some()
 }
 
 fn boolean_operator_error(
@@ -1849,10 +1902,10 @@ fn is_accu(comprehension: &ComprehensionExpr, expr: &Expression) -> bool {
 fn guard_holds<'v>(
     guard: Option<&Expression>,
     scope: &Context<'_, 'v>,
-    frame: Option<&BlockFrame<'_, 'v>>,
+    eval: Eval<'_, 'v>,
 ) -> Result<bool, ExecutionError> {
     guard.map_or(Ok(true), |guard| {
-        try_bool(Value::resolve_in(guard, scope, frame))
+        try_bool(Value::resolve_in(guard, scope, eval))
     })
 }
 
@@ -1928,22 +1981,19 @@ fn fold<'v>(
     accu_init: CowVal<'_, 'v>,
     iter: &(dyn Val + 'v),
     ctx: &Context<'_, 'v>,
-    frame: Option<&BlockFrame<'_, 'v>>,
+    eval: Eval<'_, 'v>,
 ) -> Result<Box<dyn Val + 'v>, ExecutionError> {
-    let budget = ctx.frame();
     let mut scope = ctx.new_inner_scope();
     let mut accu = Accumulator::of(comprehension, accu_init, iter, &mut scope);
     let mut entries = Entries::of(comprehension, iter)?;
     while entries.bind_next(&mut scope)? {
-        if let Some(budget) = budget {
-            budget.tick()?;
-        }
-        if !try_bool(Value::resolve_in(&comprehension.loop_cond, &scope, frame))? {
+        eval.limits.tick()?;
+        if !try_bool(Value::resolve_in(&comprehension.loop_cond, &scope, eval))? {
             break;
         }
-        accu.step(comprehension, &mut scope, frame)?;
+        accu.step(comprehension, &mut scope, eval)?;
     }
-    accu.finish(comprehension, scope, frame)
+    accu.finish(comprehension, scope, eval)
 }
 
 /// The names `comprehension` binds to each entry of its range.
@@ -2032,11 +2082,11 @@ impl<'c, 'v> Accumulator<'c, 'v> {
         &mut self,
         comprehension: &ComprehensionExpr,
         scope: &mut Context<'_, 'v>,
-        frame: Option<&BlockFrame<'_, 'v>>,
+        eval: Eval<'_, 'v>,
     ) -> Result<(), ExecutionError> {
         match self {
             Self::Generic { deferred, shadowed } => {
-                let step = Value::resolve_in(&comprehension.loop_step, scope, frame);
+                let step = Value::resolve_in(&comprehension.loop_step, scope, eval);
                 if let Some(accu) = deferred.step(step)? {
                     let accu = accu.into_owned();
                     match shadowed {
@@ -2046,19 +2096,19 @@ impl<'c, 'v> Accumulator<'c, 'v> {
                 }
             }
             Self::List(step, list) => {
-                if guard_holds(step.guard, scope, frame)? {
-                    list.extend(Value::resolve_in(step.items, scope, frame)?.as_ref())?;
+                if guard_holds(step.guard, scope, eval)? {
+                    list.extend(Value::resolve_in(step.items, scope, eval)?.as_ref())?;
                 }
             }
             Self::Map(step, map) => {
-                if guard_holds(step.guard, scope, frame)? {
+                if guard_holds(step.guard, scope, eval)? {
                     match step.insertion {
                         Insertion::Entry { key, value } => map.insert(
-                            Value::resolve_in(key, scope, frame)?,
-                            Value::resolve_in(value, scope, frame)?,
+                            Value::resolve_in(key, scope, eval)?,
+                            Value::resolve_in(value, scope, eval)?,
                         )?,
                         Insertion::Entries(entries) => {
-                            map.extend(Value::resolve_in(entries, scope, frame)?.as_ref())?
+                            map.extend(Value::resolve_in(entries, scope, eval)?.as_ref())?
                         }
                     }
                 }
@@ -2072,7 +2122,7 @@ impl<'c, 'v> Accumulator<'c, 'v> {
         self,
         comprehension: &ComprehensionExpr,
         mut scope: Context<'_, 'v>,
-        frame: Option<&BlockFrame<'_, 'v>>,
+        eval: Eval<'_, 'v>,
     ) -> Result<Box<dyn Val + 'v>, ExecutionError> {
         match self {
             Self::Generic { deferred, shadowed } => {
@@ -2085,7 +2135,8 @@ impl<'c, 'v> Accumulator<'c, 'v> {
                 if let Some(accu) = shadowed {
                     scope.add_variable_as_val(&comprehension.accu_var, accu);
                 }
-                Ok(Value::resolve_in(&comprehension.result, &scope, frame)?.into_owned())
+                let result = Value::resolve_in(&comprehension.result, &scope, eval)?;
+                eval.limits.into_owned(result)
             }
             Self::List(_, list) => Ok(Box::new(list.to_immutable())),
             Self::Map(_, map) => Ok(Box::new(map.to_immutable())),
@@ -2230,12 +2281,14 @@ fn try_bool(val: Result<CowVal<'_, '_>, ExecutionError>) -> Result<bool, Executi
 #[inline(always)]
 fn call_function<'e, 'p, 'v>(
     ctx: &'e Context<'p, 'v>,
+    limits: Limits<'e>,
     name: &str,
     ftx_name: &'e str,
     args: Vec<CowVal<'e, 'v>>,
 ) -> Result<CowVal<'e, 'v>, ExecutionError> {
+    limits.poll()?;
     if let Some(op) = ctx.env().find_op(name, false, &args) {
-        return op.call(args);
+        return op.call(limits, args);
     }
     let func = match ctx.get_function(name) {
         Some(func) => func,
@@ -2258,6 +2311,7 @@ fn call_function<'e, 'p, 'v>(
 /// `left.field`, or `has(left.field)` when `test` is set.
 #[inline(always)]
 fn select_field<'b, 'v>(
+    limits: Limits<'_>,
     left: CowVal<'b, 'v>,
     field: &str,
     test: bool,
@@ -2301,7 +2355,7 @@ fn select_field<'b, 'v>(
                 if inner.as_indexer().is_none() {
                     return Err(no_such_key());
                 }
-                select_optional(inner, &key, "_._", |_| no_such_key())
+                select_optional(limits, inner, &key, "_._", |_| no_such_key())
             };
         }
     };
@@ -2368,6 +2422,7 @@ fn field_is_set(
 /// read. Without one, the [`into_optional`] of reading it. `function` and
 /// `missing` are as for [`index_into`].
 fn select_optional<'b, 'v>(
+    limits: Limits<'_>,
     value: CowVal<'b, 'v>,
     field: &dyn Val,
     function: &str,
@@ -2375,9 +2430,8 @@ fn select_optional<'b, 'v>(
 ) -> Result<CowVal<'b, 'v>, ExecutionError> {
     match field_is_set(value.as_ref(), field, function).transpose()? {
         Some(false) => Ok(CowVal::owned(CelOptional::none())),
-        Some(true) => index_into(value, field, function, missing)
-            .map(|field| CowVal::owned(CelOptional::of(field.into_owned()))),
-        None => into_optional(index_into(value, field, function, missing)),
+        Some(true) => optional_of(limits, index_into(value, field, function, missing)?),
+        None => into_optional(limits, index_into(value, field, function, missing)),
     }
 }
 
@@ -2386,15 +2440,39 @@ fn select_optional<'b, 'v>(
 /// key and an index out of bounds say. Any other failure stays one, as in
 /// cel-go: `a` can't be indexed with `b` at all.
 fn into_optional<'b, 'v>(
+    limits: Limits<'_>,
     result: Result<CowVal<'b, 'v>, ExecutionError>,
 ) -> Result<CowVal<'b, 'v>, ExecutionError> {
     match result {
-        Ok(value) => Ok(CowVal::owned(CelOptional::of(value.into_owned()))),
+        Ok(value) => optional_of(limits, value),
         Err(ExecutionError::NoSuchKey(_) | ExecutionError::IndexOutOfBounds(_)) => {
             Ok(CowVal::owned(CelOptional::none()))
         }
         Err(error) => Err(error),
     }
+}
+
+/// `optional.of(value)`, of a `value` made [owned](Limits::into_owned).
+fn optional_of<'b, 'v>(
+    limits: Limits<'_>,
+    value: CowVal<'b, 'v>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    Ok(CowVal::owned(CelOptional::of(limits.into_owned(value)?)))
+}
+
+/// Whether each of the elements of `list` is optional, by index: nothing at all
+/// when none is.
+fn optional_elements(list: &ListExpr) -> Vec<bool> {
+    if list.optional_indices.is_empty() {
+        return Vec::new();
+    }
+    let mut is_optional = vec![false; list.elements.len()];
+    for &idx in &list.optional_indices {
+        if let Some(is_optional) = is_optional.get_mut(idx) {
+            *is_optional = true;
+        }
+    }
+    is_optional
 }
 
 /// Indexes `value` with `idx`: a borrowed container hands out a borrow of
@@ -2674,12 +2752,28 @@ fn checked_op(
 
 #[cfg(test)]
 mod tests {
+    use super::optional_elements;
+    use crate::common::ast::{IdedExpr, ListExpr};
     use crate::common::traits::Sizer;
     use crate::common::types::{CelInt, Type, LIST_TYPE};
     use crate::common::value::{StaticVal, Val};
     use crate::{objects::Key, Context, Env, ExecutionError, Program, ResolveResult, Value};
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    /// The parser lists the indices in order, but anyone can make a [`ListExpr`].
+    #[test]
+    fn optional_elements_are_found_whatever_the_order_of_their_indices() {
+        let elements = vec![IdedExpr::default(); 3];
+        for (indices, expected) in [
+            (vec![], vec![]),
+            (vec![1], vec![false, true, false]),
+            (vec![2, 0, 2, 9], vec![true, false, true]),
+        ] {
+            let list = ListExpr::new_with_optionals(elements.clone(), indices);
+            assert_eq!(optional_elements(&list), expected);
+        }
+    }
 
     #[test]
     fn test_indexed_map_access() {

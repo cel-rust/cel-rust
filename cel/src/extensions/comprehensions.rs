@@ -306,8 +306,7 @@ fn iter_vars(
 /// `cel.@mapInsert(map, key, value)`: a copy of `map`, with `value` at `key`.
 /// Fails on a key `map` already has.
 fn insert_entry<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
-    let [map, key, value] = <[CowVal; 3]>::try_from(args)
-        .map_err(|args| ExecutionError::invalid_argument_count(3, args.len()))?;
+    let [map, key, value] = super::take_args(args)?;
     let mut copy = MutableMap::default();
     copy.extend(map.as_ref())?;
     copy.insert(key, value)?;
@@ -317,8 +316,7 @@ fn insert_entry<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, Exe
 /// `cel.@mapInsert(map, entries)`: a copy of `map`, with the entries of the
 /// map `entries`. Fails on a key `map` already has.
 fn insert_entries<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
-    let [map, entries] = <[CowVal; 2]>::try_from(args)
-        .map_err(|args| ExecutionError::invalid_argument_count(2, args.len()))?;
+    let [map, entries] = super::take_args(args)?;
     let mut copy = MutableMap::default();
     copy.extend(map.as_ref())?;
     copy.extend(entries.as_ref())?;

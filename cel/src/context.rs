@@ -161,7 +161,8 @@ impl<'p, 'v> Context<'p, 'v> {
         }
     }
 
-    /// Sets the [`Interrupt`] handle polled while evaluating comprehensions.
+    /// Sets the [`Interrupt`] handle polled throughout an evaluation, see
+    /// [`runtime`](crate::runtime#when-the-handle-is-polled) for when.
     ///
     /// The handle is consulted for every evaluation performed with this context
     /// (or a scope derived from it) until it is replaced. When it reports an
@@ -207,6 +208,7 @@ impl<'p, 'v> Context<'p, 'v> {
     }
 
     /// The [`Frame`] of the evaluation this context takes part in, if any.
+    #[inline]
     pub(crate) fn frame(&self) -> Option<&Frame<'v>> {
         match self {
             Context::Root { .. } => None,
