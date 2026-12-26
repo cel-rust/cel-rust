@@ -622,6 +622,17 @@ impl<'a> Poller<'a> {
         self.advance(Self::steps_over(len))
     }
 
+    /// Polls the handle, whatever the steps taken: for a built-in to go from one
+    /// long step to the next.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`advance`](Self::advance) does.
+    #[cfg(feature = "regex")]
+    pub(crate) fn poll(&mut self) -> Result<(), ExecutionError> {
+        self.advance(Self::STEPS_PER_POLL)
+    }
+
     /// Whether any value in `values` equals `target`, polling the handle in
     /// proportion to the cost of comparing `target`.
     ///
@@ -1228,6 +1239,10 @@ mod tests {
                  == 20 * 2 * texts[0].size()",
                 true,
             ),
+            #[cfg(feature = "regex")]
+            ("s.matches('(?:[01]{1,50}){1,50}[2-9]')", false),
+            #[cfg(feature = "regex")]
+            ("matches(s, '(?:[01]{1,50}){1,50}[2-9]')", false),
         ] {
             let (result, polls) = run_polled(u64::MAX, RuntimeOptions::default(), src);
             assert_eq!(result, Ok(expected.into()), "{src}");

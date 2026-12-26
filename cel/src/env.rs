@@ -1776,6 +1776,15 @@ mod tests {
         let int = || CowVal::owned(CelInt::from(1));
         let yes = Value::Bool(true);
         for (name, member, args, expected) in [
+            #[cfg(feature = "regex")]
+            (
+                "matches",
+                false,
+                vec![string("a"), string("a")],
+                yes.clone(),
+            ),
+            #[cfg(feature = "regex")]
+            ("matches", true, vec![string("a"), string("a")], yes.clone()),
             ("sets.contains", false, vec![list(), list()], yes.clone()),
             ("sets.equivalent", false, vec![list(), list()], yes.clone()),
             ("sets.intersects", false, vec![list(), list()], yes),
