@@ -1767,6 +1767,8 @@ mod tests {
         let mut env = Env::stdlib();
         env.add_extension(crate::extensions::lists).unwrap();
         env.add_extension(crate::extensions::sets).unwrap();
+        env.add_extension(crate::extensions::strings).unwrap();
+        let string = |s: &'static str| CowVal::owned(CelString::from(s));
         let list = || {
             let item: Box<dyn Val> = Box::new(CelString::from("a"));
             CowVal::owned(CelList::from(vec![item]))
@@ -1778,6 +1780,20 @@ mod tests {
             ("sets.equivalent", false, vec![list(), list()], yes.clone()),
             ("sets.intersects", false, vec![list(), list()], yes),
             ("distinct", true, vec![list()], vec!["a"].into()),
+            ("join", true, vec![list()], "a".into()),
+            ("join", true, vec![list(), string("-")], "a".into()),
+            (
+                "replace",
+                true,
+                vec![string("aa"), string("a"), string("b")],
+                "bb".into(),
+            ),
+            (
+                "replace",
+                true,
+                vec![string("aa"), string("a"), string("b"), int()],
+                "ba".into(),
+            ),
         ] {
             if !member {
                 assert!(env.find_overload(name, &args).is_some(), "{name}");

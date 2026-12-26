@@ -608,6 +608,20 @@ impl<'a> Poller<'a> {
         frame.poll_now()
     }
 
+    /// Accounts for copying or comparing `len` bytes, and polls the handle if
+    /// it's due.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`advance`](Self::advance) does.
+    #[inline]
+    pub(crate) fn advance_bytes(&mut self, len: usize) -> Result<(), ExecutionError> {
+        if self.frame.is_none() {
+            return Ok(());
+        }
+        self.advance(Self::steps_over(len))
+    }
+
     /// Whether any value in `values` equals `target`, polling the handle in
     /// proportion to the cost of comparing `target`.
     ///
@@ -1202,6 +1216,12 @@ mod tests {
             ("sets.contains(texts, texts)", true),
             ("lists.distinct() == lists", true),
             ("sets.contains(lists, lists)", true),
+            ("digits.join(s).size() == 300 + 299 * s.size()", true),
+            ("zeros.replace('0', s).size() == 300 * s.size()", true),
+            (
+                "s.replace('0', s, 300).size() == s.size() * 301 - 300",
+                true,
+            ),
         ] {
             let (result, polls) = run_polled(u64::MAX, RuntimeOptions::default(), src);
             assert_eq!(result, Ok(expected.into()), "{src}");
@@ -1417,6 +1437,23 @@ mod tests {
         assert_eq!(polls_after(usize::MAX), 4);
         assert_eq!(polls_after(Poller::STEPS_PER_POLL - 1), 4);
         assert_eq!(polls_after(1), 5);
+    }
+
+    #[test]
+    fn advancing_bytes_polls_in_proportion_to_length() {
+        let polls = AtomicU64::new(0);
+        let interrupt = || {
+            polls.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        let frame = Frame::new(&RuntimeOptions::default(), Some(&interrupt));
+        let mut poller = Poller::new(Some(&frame));
+        poller
+            .advance_bytes(Poller::BYTES_PER_STEP * (Poller::STEPS_PER_POLL - 2))
+            .unwrap();
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+        poller.advance_bytes(0).unwrap();
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
