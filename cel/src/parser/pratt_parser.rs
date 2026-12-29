@@ -985,25 +985,6 @@ fn unescape(value: &str, is_bytes: bool) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn pos_for_offset(source: &str, start: usize) -> (isize, isize) {
-    let start = start as isize;
-    let mut offset = 0;
-    let mut line = 0;
-    for l in source.split_inclusive('\n') {
-        line += 1;
-        offset += l.len() as isize;
-        if start < offset {
-            return (line, start + (l.len() as isize) - offset + 1);
-        }
-    }
-    if line == 0 {
-        (1, 1)
-    } else {
-        let last_line_len = source.lines().last().map_or(0, |l| l.len() as isize);
-        (line, last_line_len + 1)
-    }
-}
-
 struct PrattLogicManager {
     function: String,
     terms: Vec<IdedExpr>,
@@ -1446,7 +1427,11 @@ impl<'a> PrattParserWorker<'a> {
             };
         }
         self.error_count += 1;
-        let pos = pos_for_offset(self.source, tok.start);
+        let pos = self
+            .helper
+            .source_info
+            .pos_for_offset(tok.start)
+            .unwrap_or((1, 1));
         if self.error_count <= self.error_reporting_limit {
             self.errors.push(ParseError {
                 source: None,
@@ -2795,6 +2780,21 @@ mod tests {
                 Some((start, src.len() as u32)),
                 "{src}"
             );
+        }
+    }
+
+    #[test]
+    fn error_columns_count_characters_and_preserve_trailing_lines() {
+        for (src, pos) in [
+            ("'é' + )", (1, 7)),
+            ("'é' + has(7)", (1, 11)),
+            ("'🦀' +", (1, 6)),
+            ("a ==\n", (2, 1)),
+            ("a ==\r\n", (2, 1)),
+            ("a ==\n\n", (3, 1)),
+        ] {
+            let err = Parser::new().parse(src).unwrap_err();
+            assert_eq!(err.errors[0].pos, pos, "{src:?}");
         }
     }
 
