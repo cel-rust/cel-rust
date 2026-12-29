@@ -1112,8 +1112,11 @@ impl PrattParser {
         Self::default()
     }
 
+    /// Limit expression nesting and operator chains independently, as in
+    /// [`Parser::max_recursion_depth`](crate::parser::Parser::max_recursion_depth).
     pub fn max_recursion_depth(mut self, max: u16) -> Self {
-        self.max_recursion_depth = max;
+        // The outermost expression occupies the first level, as in Parser.
+        self.max_recursion_depth = max.saturating_add(1);
         self
     }
 
@@ -1169,6 +1172,8 @@ struct PrattParserWorker<'a> {
     curr_tok: Token,
     peek_tok: Token,
     recursion_depth: usize,
+    // Operator depth of the last expression parsed, including iterative chains.
+    operand_depth: usize,
     recursion_limit_exceeded: bool,
     error_count: u32,
     max_recursion_depth: u16,
@@ -1194,6 +1199,7 @@ impl<'a> PrattParserWorker<'a> {
             curr_tok: Token::default(),
             peek_tok: Token::default(),
             recursion_depth: 0,
+            operand_depth: 0,
             recursion_limit_exceeded: false,
             error_count: 0,
             max_recursion_depth: parser.max_recursion_depth,
@@ -1574,7 +1580,7 @@ impl<'a> PrattParserWorker<'a> {
         if self.recursion_limit_exceeded {
             return false;
         }
-        if depth <= usize::from(self.max_recursion_depth) {
+        if depth < usize::from(self.max_recursion_depth) {
             return true;
         }
         self.recursion_limit_exceeded = true;
@@ -1606,7 +1612,27 @@ impl<'a> PrattParserWorker<'a> {
         expr
     }
 
+    // A container adds no operator level, but a later operator applies to
+    // its deepest element, which needn't be the last one.
+    fn parse_element(&mut self) -> IdedExpr {
+        let previous = self.operand_depth;
+        let expr = self.parse_expr();
+        self.operand_depth = previous.max(self.operand_depth);
+        expr
+    }
+
+    fn push_operator(&mut self, lhs_depth: usize) -> bool {
+        let depth = lhs_depth.max(self.operand_depth);
+        // Like the ANTLR visitor, allow one operator even at limit zero.
+        if !self.check_depth(depth) {
+            return false;
+        }
+        self.operand_depth = depth + 1;
+        true
+    }
+
     fn parse_binary_and_ternary(&mut self, min_prec: u8) -> IdedExpr {
+        self.operand_depth = 0;
         let lhs = self.parse_selector_chain();
         self.parse_binary_tail(lhs, min_prec)
     }
@@ -1631,7 +1657,11 @@ impl<'a> PrattParserWorker<'a> {
 
             let op_tok = self.next_token();
             let op_id = self.next_id(&op_tok);
+            let lhs_depth = self.operand_depth;
             let rhs = self.parse_binary_and_ternary(op_info.precedence + 1);
+            if !self.push_operator(lhs_depth) {
+                return IdedExpr::default();
+            }
             lhs = IdedExpr {
                 id: op_id,
                 expr: Expr::Call(CallExpr {
@@ -1647,7 +1677,9 @@ impl<'a> PrattParserWorker<'a> {
     fn parse_ternary(&mut self, lhs: IdedExpr) -> IdedExpr {
         let q_tok = self.next_token();
         let op_id = self.next_id(&q_tok);
+        let condition_depth = self.operand_depth;
         let true_expr = self.parse_binary_and_ternary(1);
+        let depth = condition_depth.max(self.operand_depth);
         if !self.expect(
             TokenKind::TokColon,
             "expected ':' in conditional expression",
@@ -1655,6 +1687,9 @@ impl<'a> PrattParserWorker<'a> {
             return lhs;
         }
         let false_expr = self.parse_expr();
+        if !self.push_operator(depth) {
+            return IdedExpr::default();
+        }
         IdedExpr {
             id: op_id,
             expr: Expr::Call(CallExpr {
@@ -1673,7 +1708,10 @@ impl<'a> PrattParserWorker<'a> {
         };
         while self.peek_tok.kind == op_info.kind {
             let op_tok = self.next_token();
+            // Logical chains are balanced or variadic.
+            let depth = self.operand_depth;
             let rhs = self.parse_binary_and_ternary(op_info.precedence + 1);
+            self.operand_depth = depth.max(self.operand_depth);
             let op_id = self.next_id(&op_tok);
             l.add_term(op_id, rhs);
         }
@@ -1700,7 +1738,9 @@ impl<'a> PrattParserWorker<'a> {
         mut lhs: IdedExpr,
         mut can_be_struct_name: bool,
     ) -> IdedExpr {
+        let mut in_type_name = false;
         loop {
+            let lhs_depth = self.operand_depth;
             match self.peek_tok.kind {
                 TokenKind::TokDot => {
                     let dot_tok = self.next_token();
@@ -1749,8 +1789,12 @@ impl<'a> PrattParserWorker<'a> {
                         let lparen = self.next_token();
                         let call_id = self.next_id(&lparen);
                         let args = self.parse_arguments(TokenKind::TokRightParen);
+                        if !self.push_operator(lhs_depth) {
+                            return IdedExpr::default();
+                        }
                         lhs = self.call_or_macro(call_id, field, Some(lhs), args);
                         can_be_struct_name = false;
+                        continue;
                     } else {
                         let dot_id = self.next_id(&dot_tok);
                         lhs = IdedExpr {
@@ -1762,6 +1806,17 @@ impl<'a> PrattParserWorker<'a> {
                             }),
                         };
                         can_be_struct_name = can_be_struct_name && !is_quoted;
+                    }
+                    // Only look ahead at the limit. The dots in pkg.sub.Msg{}
+                    // belong to the type name, not to a chain of selections.
+                    if can_be_struct_name
+                        && !in_type_name
+                        && lhs_depth >= usize::from(self.max_recursion_depth)
+                    {
+                        in_type_name = self.is_struct_creation_ahead();
+                    }
+                    if !in_type_name && !self.push_operator(lhs_depth) {
+                        return IdedExpr::default();
                     }
                 }
                 TokenKind::TokLeftBracket => {
@@ -1776,6 +1831,9 @@ impl<'a> PrattParserWorker<'a> {
                         }
                     }
                     let index = self.parse_expr();
+                    if !self.push_operator(lhs_depth) {
+                        return IdedExpr::default();
+                    }
                     self.expect(TokenKind::TokRightBracket, "expected ']'");
                     let op_name = if optional {
                         operators::OPT_INDEX
@@ -1801,6 +1859,8 @@ impl<'a> PrattParserWorker<'a> {
                         return self.report_error(&peek, "expected struct name".to_string());
                     };
                     let obj_id = self.next_id(&peek);
+                    in_type_name = false;
+                    self.operand_depth = 0;
                     lhs = self.parse_struct(obj_id, struct_name);
                     can_be_struct_name = false;
                 }
@@ -1859,7 +1919,7 @@ impl<'a> PrattParserWorker<'a> {
                 break;
             }
             let field_id = self.next_id(&colon_tok);
-            let val = self.parse_expr();
+            let val = self.parse_element();
             fields.push(IdedEntryExpr {
                 id: field_id,
                 expr: EntryExpr::StructField(StructFieldExpr {
@@ -2063,7 +2123,7 @@ impl<'a> PrattParserWorker<'a> {
             if optional {
                 optionals.push(elems.len());
             }
-            let elem = self.parse_expr();
+            let elem = self.parse_element();
             elems.push(elem);
             if self.peek_tok.kind == TokenKind::TokComma {
                 self.next_token();
@@ -2100,13 +2160,13 @@ impl<'a> PrattParserWorker<'a> {
                 }
             }
             let entry_id = self.alloc_id();
-            let key = self.parse_expr();
+            let key = self.parse_element();
             let colon_tok = self.peek_tok;
             if !self.expect(TokenKind::TokColon, "expected ':' in map entry") {
                 break;
             }
             self.set_token_location(entry_id, &colon_tok);
-            let val = self.parse_expr();
+            let val = self.parse_element();
             entries.push(IdedEntryExpr {
                 id: entry_id,
                 expr: EntryExpr::MapEntry(MapEntryExpr {
@@ -2178,10 +2238,11 @@ impl<'a> PrattParserWorker<'a> {
     }
 
     fn parse_arguments(&mut self, close_tok: TokenKind) -> Vec<IdedExpr> {
+        self.operand_depth = 0;
         let mut args = Vec::new();
         if self.peek_tok.kind != close_tok && self.peek_tok.kind != TokenKind::TokEnd {
             loop {
-                args.push(self.parse_expr());
+                args.push(self.parse_element());
                 if self.peek_tok.kind == TokenKind::TokComma {
                     self.next_token();
                     if self.peek_tok.kind == close_tok {
@@ -2618,7 +2679,7 @@ mod tests {
             let err = Parser::new().max_recursion_depth(2).parse(src).unwrap_err();
             assert_eq!(err.errors.len(), 1, "{src}");
             assert_eq!(
-                err.errors[0].msg, "expression recursion limit exceeded: 2",
+                err.errors[0].msg, "expression recursion limit exceeded: 3",
                 "{src}"
             );
         }
@@ -2635,6 +2696,83 @@ mod tests {
             let expected = crate::parser::Parser::new().parse(src).unwrap();
             assert_eq!(Parser::new().parse(src).unwrap(), expected, "{src}");
         }
+    }
+
+    #[test]
+    fn default_operator_limit_matches_antlr() {
+        for n in [96, 97] {
+            let src = format!("a{}", ".b".repeat(n));
+            let expected = crate::parser::Parser::new().parse(&src).is_ok();
+            assert_eq!(Parser::new().parse(&src).is_ok(), expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn operator_chains_match_antlr_at_the_limit() {
+        for (base, suffix) in [
+            ("1", " + 1"),
+            ("1", " < 1"),
+            ("a", ".b"),
+            ("a", ".f()"),
+            ("a", "[0]"),
+            ("[1]", ".map(x, x)"),
+        ] {
+            for n in [11, 12] {
+                let src = format!("{base}{}", suffix.repeat(n));
+                let result = Parser::new().max_recursion_depth(10).parse(&src);
+                let antlr = crate::parser::Parser::new()
+                    .max_recursion_depth(10)
+                    .parse(&src);
+                assert_eq!(result.is_ok(), antlr.is_ok(), "{src}");
+                if n == 12 {
+                    let errors = result.unwrap_err().errors;
+                    assert_eq!(errors.len(), 1);
+                    assert_eq!(errors[0].msg, "expression recursion limit exceeded: 11");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn operator_depth_uses_the_deepest_operand() {
+        // Four operators on the deepest path. Grouping, containers, logical
+        // chains and qualified type names don't add operator levels.
+        for src in [
+            "x + (a.b.c.d)",
+            "(a.b.c.d) + x",
+            "x[a.b.c.d]",
+            "x.f(a.b.c.d, 1)",
+            "a.b.c.d.f(1)",
+            "f(a.b.c.d, 1).e",
+            "[a.b.c.d, 1][0]",
+            "{a.b.c.d: 1, 2: 3}[0]",
+            "{1: a.b.c.d, 2: 3}[1]",
+            "a.b.c.d.e.Msg{f: a.b.c.d, g: 1}.e",
+            "(x && a.b.c.d && y).e",
+            "(a.b.c.d || x).e",
+            "a.b.c.d ? x : y",
+            "x ? a.b.c.d : y",
+            "x ? y : a.b.c.d",
+            "x.?a[?0].b.c",
+            "-a.b.c.d + x",
+        ] {
+            let parse = |limit| {
+                Parser::new()
+                    .enable_optional_syntax(true)
+                    .max_recursion_depth(limit)
+                    .parse(src)
+            };
+            assert!(parse(3).is_ok(), "{src}");
+            assert!(parse(2).is_err(), "{src}");
+        }
+    }
+
+    #[test]
+    fn independent_depth_budgets() {
+        let parse = |src| Parser::new().max_recursion_depth(3).parse(src);
+        assert!(parse("(((a.b.c.d.e)))").is_ok());
+        assert!(parse("a.b.c.d.e + 1").is_err());
+        assert!(parse("a.b.c.d.e.f.Msg{}.x.y.z.a.b").is_err());
     }
 
     #[test]
