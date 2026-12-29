@@ -1127,6 +1127,7 @@ impl PrattParser {
         self
     }
 
+    /// Check the number of allocated expression IDs before and after each macro expansion.
     pub fn max_expression_node_count(mut self, limit: usize) -> Self {
         self.max_expression_node_count = limit;
         self
@@ -1459,6 +1460,20 @@ impl<'a> PrattParserWorker<'a> {
         }
     }
 
+    fn macro_limit_error(&mut self, id: u64, name: &str) -> IdedExpr {
+        self.errors.push(ParseError {
+            source: None,
+            pos: self.helper.source_info.pos_for(id).unwrap_or((1, 1)),
+            msg: format!(
+                "expression count exceeds limit of {} while expanding macro '{name}'",
+                self.max_expression_node_count
+            ),
+            expr_id: id,
+            source_info: None,
+        });
+        IdedExpr::default()
+    }
+
     fn call_or_macro(
         &mut self,
         id: u64,
@@ -1467,25 +1482,20 @@ impl<'a> PrattParserWorker<'a> {
         mut args: Vec<IdedExpr>,
     ) -> IdedExpr {
         if let Some(m) = self.macros.find(&func_name, target.as_ref(), &args) {
-            if self.helper.next_id as usize > self.max_expression_node_count {
-                let pos = self.helper.source_info.pos_for(id).unwrap_or((1, 1));
-                self.errors.push(ParseError {
-                    source: None,
-                    pos,
-                    msg: format!(
-                        "expression count exceeds limit of {} while expanding macro '{}'",
-                        self.max_expression_node_count, func_name
-                    ),
-                    expr_id: id,
-                    source_info: None,
-                });
-                return IdedExpr::default();
+            // IDs start at one. The expander can allocate more, even on the last call.
+            let limit = self.max_expression_node_count as u64;
+            if self.helper.next_id - 1 > limit {
+                return self.macro_limit_error(id, &func_name);
             }
             let mut macro_helper = MacroExprHelper {
                 helper: &mut self.helper,
                 id,
             };
-            match m.expand(&mut macro_helper, &mut target, &mut args) {
+            let result = m.expand(&mut macro_helper, &mut target, &mut args);
+            if self.helper.next_id - 1 > limit {
+                return self.macro_limit_error(id, &func_name);
+            }
+            match result {
                 Ok(Some(expr)) => return expr,
                 Ok(None) => {}
                 Err(err) => {
@@ -2549,6 +2559,43 @@ mod tests {
             parser.parse(src).unwrap(),
             Parser::new().parse(src).unwrap()
         );
+    }
+
+    #[test]
+    fn macro_limit_includes_the_expansion() {
+        let parse = |src, limit| Parser::new().max_expression_node_count(limit).parse(src);
+        // The call, identifier and select take three IDs. has adds a test select.
+        assert!(parse("has(a.b)", 4).is_ok());
+        assert!(parse("has(a.b)", 3).is_err());
+        for src in [
+            "a.exists(x, x == 1)",
+            "a.all(x, x > 1)",
+            "[1,2,3].map(x, x*x)",
+        ] {
+            let err = parse(src, 10).unwrap_err();
+            assert!(
+                err.errors[0]
+                    .msg
+                    .contains("expression count exceeds limit of 10"),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn macro_limit_allows_exactly_as_many_ids_as_configured() {
+        let mut parser = Parser::new();
+        parser.macros = Arc::new(Macros::from_iter([crate::parser::Macro::global(
+            "f",
+            1,
+            |_, _, _| Ok(None),
+        )]));
+        assert!(parser
+            .clone()
+            .max_expression_node_count(2)
+            .parse("f(x)")
+            .is_ok());
+        assert!(parser.max_expression_node_count(1).parse("f(x)").is_err());
     }
 
     #[test]
