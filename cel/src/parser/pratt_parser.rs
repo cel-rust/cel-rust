@@ -1459,14 +1459,14 @@ impl<'a> PrattParserWorker<'a> {
         }
     }
 
-    fn expand_macro(
+    fn call_or_macro(
         &mut self,
         id: u64,
-        func_name: &str,
+        func_name: String,
         mut target: Option<IdedExpr>,
         mut args: Vec<IdedExpr>,
-    ) -> Option<IdedExpr> {
-        if let Some(m) = self.macros.find(func_name, target.as_ref(), &args) {
+    ) -> IdedExpr {
+        if let Some(m) = self.macros.find(&func_name, target.as_ref(), &args) {
             if self.helper.next_id as usize > self.max_expression_node_count {
                 let pos = self.helper.source_info.pos_for(id).unwrap_or((1, 1));
                 self.errors.push(ParseError {
@@ -1479,41 +1479,28 @@ impl<'a> PrattParserWorker<'a> {
                     expr_id: id,
                     source_info: None,
                 });
-                return Some(IdedExpr::default());
+                return IdedExpr::default();
             }
             let mut macro_helper = MacroExprHelper {
                 helper: &mut self.helper,
                 id,
             };
             match m.expand(&mut macro_helper, &mut target, &mut args) {
-                Ok(expansion) => expansion,
+                Ok(Some(expr)) => return expr,
+                Ok(None) => {}
                 Err(err) => {
                     self.errors.push(err);
-                    Some(IdedExpr::default())
+                    return IdedExpr::default();
                 }
             }
-        } else {
-            None
         }
-    }
-
-    fn global_call_or_macro(
-        &mut self,
-        id: u64,
-        func_name: String,
-        args: Vec<IdedExpr>,
-    ) -> IdedExpr {
-        if let Some(expr) = self.expand_macro(id, &func_name, None, args.clone()) {
-            expr
-        } else {
-            IdedExpr {
-                id,
-                expr: Expr::Call(CallExpr {
-                    target: None,
-                    func_name,
-                    args,
-                }),
-            }
+        IdedExpr {
+            id,
+            expr: Expr::Call(CallExpr {
+                target: target.map(Box::new),
+                func_name,
+                args,
+            }),
         }
     }
 
@@ -1731,20 +1718,7 @@ impl<'a> PrattParserWorker<'a> {
                         let lparen = self.next_token();
                         let call_id = self.next_id(&lparen);
                         let args = self.parse_arguments(TokenKind::TokRightParen);
-                        if let Some(expr) =
-                            self.expand_macro(call_id, &field, Some(lhs.clone()), args.clone())
-                        {
-                            lhs = expr;
-                        } else {
-                            lhs = IdedExpr {
-                                id: call_id,
-                                expr: Expr::Call(CallExpr {
-                                    target: Some(Box::new(lhs)),
-                                    func_name: field,
-                                    args,
-                                }),
-                            };
-                        }
+                        lhs = self.call_or_macro(call_id, field, Some(lhs), args);
                         can_be_struct_name = false;
                     } else {
                         let dot_id = self.next_id(&dot_tok);
@@ -1941,7 +1915,7 @@ impl<'a> PrattParserWorker<'a> {
             } else {
                 operators::LOGICAL_NOT.to_string()
             };
-            operand = self.global_call_or_macro(op.id, op_name, vec![operand]);
+            operand = self.call_or_macro(op.id, op_name, None, vec![operand]);
         }
         operand
     }
@@ -2190,7 +2164,7 @@ impl<'a> PrattParserWorker<'a> {
             let call_id = self.next_id(&lparen);
             let args = self.parse_arguments(TokenKind::TokRightParen);
             *can_be_struct_name = false;
-            return self.global_call_or_macro(call_id, name, args);
+            return self.call_or_macro(call_id, name, None, args);
         }
         *can_be_struct_name = !is_quoted;
         let target_tok = if leading_dot { first_tok } else { id_tok };
@@ -2559,6 +2533,22 @@ mod tests {
         ] {
             assert!(Parser::new().parse(src).is_err(), "{src}");
         }
+    }
+
+    #[test]
+    fn declined_macros_preserve_the_call() {
+        use crate::parser::Macro;
+
+        let mut parser = Parser::new();
+        parser.macros = Arc::new(Macros::from_iter([
+            Macro::global("f", 1, |_, _, _| Ok(None)),
+            Macro::receiver("g", 1, |_, _, _| Ok(None)),
+        ]));
+        let src = "f(x).g(f(y)).g(z)";
+        assert_eq!(
+            parser.parse(src).unwrap(),
+            Parser::new().parse(src).unwrap()
+        );
     }
 
     #[test]
