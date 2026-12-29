@@ -1944,6 +1944,19 @@ impl<'a> PrattParserWorker<'a> {
         }
     }
 
+    fn parse_negative_literal(&mut self, minus: Token) -> IdedExpr {
+        // One literal spans both tokens, including any whitespace between them.
+        let id = self.next_id(&Token {
+            end: self.peek_tok.end,
+            ..minus
+        });
+        if self.peek_tok.kind == TokenKind::TokInt {
+            self.parse_negative_int_literal(id)
+        } else {
+            self.parse_negative_double_literal(id)
+        }
+    }
+
     fn parse_unary_ops(&mut self) -> IdedExpr {
         let first_op = self.next_token();
         let op_type = first_op.kind;
@@ -1957,12 +1970,7 @@ impl<'a> PrattParserWorker<'a> {
             && (self.peek_tok.kind == TokenKind::TokInt
                 || self.peek_tok.kind == TokenKind::TokFloat)
         {
-            let op_id = self.next_id(&first_op);
-            let mut lhs = if self.peek_tok.kind == TokenKind::TokInt {
-                self.parse_negative_int_literal(op_id)
-            } else {
-                self.parse_negative_double_literal(op_id)
-            };
+            let mut lhs = self.parse_negative_literal(first_op);
             let tok = self.peek_tok.kind;
             if tok == TokenKind::TokDot
                 || tok == TokenKind::TokLeftBracket
@@ -1992,12 +2000,8 @@ impl<'a> PrattParserWorker<'a> {
         let mut operand =
             if op_type == TokenKind::TokExclamation && self.peek_tok.kind == TokenKind::TokMinus {
                 let minus_tok = self.next_token();
-                let minus_id = self.next_id(&minus_tok);
-                if self.peek_tok.kind == TokenKind::TokInt {
-                    let lit = self.parse_negative_int_literal(minus_id);
-                    self.parse_selector_chain_tail(lit, false)
-                } else if self.peek_tok.kind == TokenKind::TokFloat {
-                    let lit = self.parse_negative_double_literal(minus_id);
+                if matches!(self.peek_tok.kind, TokenKind::TokInt | TokenKind::TokFloat) {
+                    let lit = self.parse_negative_literal(minus_tok);
                     self.parse_selector_chain_tail(lit, false)
                 } else {
                     self.report_error(&minus_tok, "unexpected '-'".to_string());
@@ -2773,6 +2777,25 @@ mod tests {
         assert!(parse("(((a.b.c.d.e)))").is_ok());
         assert!(parse("a.b.c.d.e + 1").is_err());
         assert!(parse("a.b.c.d.e.f.Msg{}.x.y.z.a.b").is_err());
+    }
+
+    #[test]
+    fn negative_literal_offsets_include_the_number() {
+        for (src, id, start) in [
+            ("-42", 1, 0),
+            ("- 0x2a", 1, 0),
+            ("-1.25", 1, 0),
+            ("!-1", 2, 1),
+            ("!- 1.5", 2, 1),
+        ] {
+            let mut worker = PrattParserWorker::new(Parser::new(), src);
+            worker.parse().unwrap();
+            assert_eq!(
+                worker.helper.source_info.offset_for(id),
+                Some((start, src.len() as u32)),
+                "{src}"
+            );
+        }
     }
 
     #[test]
