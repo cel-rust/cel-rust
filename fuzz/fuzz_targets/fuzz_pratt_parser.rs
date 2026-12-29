@@ -1,7 +1,7 @@
 #![no_main]
 
 use cel::common::ast::{EntryExpr, Expr, IdedExpr, SourceInfo};
-use cel::parser::{ParseErrors, Parser, PrattParser};
+use cel::parser::{Parser, PrattParser};
 use libfuzzer_sys::fuzz_target;
 
 fn is_word_char(c: u8) -> bool {
@@ -153,26 +153,6 @@ fn has_empty_collection_with_comma(
     false
 }
 
-// Returns true if all parse errors are recursion limit exceeded errors.
-fn has_only_recursion_limit_errors(errs: &ParseErrors) -> bool {
-    if errs.errors.is_empty() {
-        return false;
-    }
-    errs.errors.iter().all(|e| {
-        let msg_lower = e.msg.to_ascii_lowercase();
-        if msg_lower.contains("recursion limit") || msg_lower.contains("recursion depth") {
-            return true;
-        }
-        if let Some(src) = &e.source {
-            let src_lower = src.to_string().to_ascii_lowercase();
-            if src_lower.contains("recursion limit") || src_lower.contains("recursion depth") {
-                return true;
-            }
-        }
-        false
-    })
-}
-
 fuzz_target!(|text: &str| {
     if has_raw_bytes_rb_prefix(text)
         || has_uppercase_hex_prefix(text)
@@ -206,13 +186,6 @@ fuzz_target!(|text: &str| {
             );
         }
         (Err(antlr_errs), Ok(_)) => {
-            // For some expressions the two parsers allow different recursion depths;
-            // specifically, parens nested inside an operand are charged against the
-            // depth reached so far rather than accumulating on top of the enclosing parens,
-            // so the Pratt parser accepts inputs that ANTLR rejects.
-            if has_only_recursion_limit_errors(&antlr_errs) {
-                return;
-            }
             panic!(
                 "Parser error mismatch for input {:?}:\nANTLR hasError=true ({})\nPratt hasError=false",
                 text, antlr_errs

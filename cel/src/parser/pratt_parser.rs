@@ -710,6 +710,9 @@ impl<'a> Lexer<'a> {
                     self.consume_ident()
                 } else {
                     self.advance(1);
+                    while !self.source.is_char_boundary(self.pos) {
+                        self.advance(1);
+                    }
                     self.set_error(start, self.pos, "unexpected character".to_string())
                 }
             }
@@ -985,25 +988,6 @@ fn unescape(value: &str, is_bytes: bool) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn pos_for_offset(source: &str, start: usize) -> (isize, isize) {
-    let start = start as isize;
-    let mut offset = 0;
-    let mut line = 0;
-    for l in source.split_inclusive('\n') {
-        line += 1;
-        offset += l.len() as isize;
-        if start < offset {
-            return (line, start + (l.len() as isize) - offset + 1);
-        }
-    }
-    if line == 0 {
-        (1, 1)
-    } else {
-        let last_line_len = source.lines().last().map_or(0, |l| l.len() as isize);
-        (line, last_line_len + 1)
-    }
-}
-
 struct PrattLogicManager {
     function: String,
     terms: Vec<IdedExpr>,
@@ -1112,8 +1096,11 @@ impl PrattParser {
         Self::default()
     }
 
+    /// Limit expression nesting and operator chains independently, as in
+    /// [`Parser::max_recursion_depth`](crate::parser::Parser::max_recursion_depth).
     pub fn max_recursion_depth(mut self, max: u16) -> Self {
-        self.max_recursion_depth = max;
+        // The outermost expression occupies the first level, as in Parser.
+        self.max_recursion_depth = max.saturating_add(1);
         self
     }
 
@@ -1127,6 +1114,7 @@ impl PrattParser {
         self
     }
 
+    /// Check the number of allocated expression IDs before and after each macro expansion.
     pub fn max_expression_node_count(mut self, limit: usize) -> Self {
         self.max_expression_node_count = limit;
         self
@@ -1167,7 +1155,9 @@ struct PrattParserWorker<'a> {
     lexer: Lexer<'a>,
     curr_tok: Token,
     peek_tok: Token,
-    recursion_depth: u16,
+    recursion_depth: usize,
+    // Operator depth of the last expression parsed, including iterative chains.
+    operand_depth: usize,
     recursion_limit_exceeded: bool,
     error_count: u32,
     max_recursion_depth: u16,
@@ -1193,6 +1183,7 @@ impl<'a> PrattParserWorker<'a> {
             curr_tok: Token::default(),
             peek_tok: Token::default(),
             recursion_depth: 0,
+            operand_depth: 0,
             recursion_limit_exceeded: false,
             error_count: 0,
             max_recursion_depth: parser.max_recursion_depth,
@@ -1374,6 +1365,9 @@ impl<'a> PrattParserWorker<'a> {
     }
 
     fn expect(&mut self, kind: TokenKind, msg: &str) -> bool {
+        if self.recursion_limit_exceeded {
+            return false;
+        }
         if self.peek_tok.kind == kind {
             self.next_token();
             return true;
@@ -1436,7 +1430,11 @@ impl<'a> PrattParserWorker<'a> {
             };
         }
         self.error_count += 1;
-        let pos = pos_for_offset(self.source, tok.start);
+        let pos = self
+            .helper
+            .source_info
+            .pos_for_offset(tok.start)
+            .unwrap_or((1, 1));
         if self.error_count <= self.error_reporting_limit {
             self.errors.push(ParseError {
                 source: None,
@@ -1459,61 +1457,60 @@ impl<'a> PrattParserWorker<'a> {
         }
     }
 
-    fn expand_macro(
+    fn macro_limit_error(&mut self, id: u64, name: &str) -> IdedExpr {
+        self.errors.push(ParseError {
+            source: None,
+            pos: self.helper.source_info.pos_for(id).unwrap_or((1, 1)),
+            msg: format!(
+                "expression count exceeds limit of {} while expanding macro '{name}'",
+                self.max_expression_node_count
+            ),
+            expr_id: id,
+            source_info: None,
+        });
+        IdedExpr::default()
+    }
+
+    fn call_or_macro(
         &mut self,
         id: u64,
-        func_name: &str,
+        func_name: String,
         mut target: Option<IdedExpr>,
         mut args: Vec<IdedExpr>,
-    ) -> Option<IdedExpr> {
-        if let Some(m) = self.macros.find(func_name, target.as_ref(), &args) {
-            if self.helper.next_id as usize > self.max_expression_node_count {
-                let pos = self.helper.source_info.pos_for(id).unwrap_or((1, 1));
-                self.errors.push(ParseError {
-                    source: None,
-                    pos,
-                    msg: format!(
-                        "expression count exceeds limit of {} while expanding macro '{}'",
-                        self.max_expression_node_count, func_name
-                    ),
-                    expr_id: id,
-                    source_info: None,
-                });
-                return Some(IdedExpr::default());
+    ) -> IdedExpr {
+        if self.recursion_limit_exceeded {
+            return IdedExpr::default();
+        }
+        if let Some(m) = self.macros.find(&func_name, target.as_ref(), &args) {
+            // IDs start at one. The expander can allocate more, even on the last call.
+            let limit = self.max_expression_node_count as u64;
+            if self.helper.next_id - 1 > limit {
+                return self.macro_limit_error(id, &func_name);
             }
             let mut macro_helper = MacroExprHelper {
                 helper: &mut self.helper,
                 id,
             };
-            match m.expand(&mut macro_helper, &mut target, &mut args) {
-                Ok(expansion) => expansion,
+            let result = m.expand(&mut macro_helper, &mut target, &mut args);
+            if self.helper.next_id - 1 > limit {
+                return self.macro_limit_error(id, &func_name);
+            }
+            match result {
+                Ok(Some(expr)) => return expr,
+                Ok(None) => {}
                 Err(err) => {
                     self.errors.push(err);
-                    Some(IdedExpr::default())
+                    return IdedExpr::default();
                 }
             }
-        } else {
-            None
         }
-    }
-
-    fn global_call_or_macro(
-        &mut self,
-        id: u64,
-        func_name: String,
-        args: Vec<IdedExpr>,
-    ) -> IdedExpr {
-        if let Some(expr) = self.expand_macro(id, &func_name, None, args.clone()) {
-            expr
-        } else {
-            IdedExpr {
-                id,
-                expr: Expr::Call(CallExpr {
-                    target: None,
-                    func_name,
-                    args,
-                }),
-            }
+        IdedExpr {
+            id,
+            expr: Expr::Call(CallExpr {
+                target: target.map(Box::new),
+                func_name,
+                args,
+            }),
         }
     }
 
@@ -1567,23 +1564,34 @@ impl<'a> PrattParserWorker<'a> {
         text.to_string()
     }
 
-    fn parse_expr(&mut self) -> IdedExpr {
-        if self.recursion_limit_exceeded || self.is_recovery_limit_exceeded() {
-            return IdedExpr::default();
+    fn check_depth(&mut self, depth: usize) -> bool {
+        if self.recursion_limit_exceeded {
+            return false;
         }
-        if self.recursion_depth > self.max_recursion_depth {
-            self.recursion_limit_exceeded = true;
-            let msg = format!(
+        if depth < usize::from(self.max_recursion_depth) {
+            return true;
+        }
+        self.recursion_limit_exceeded = true;
+        self.peek_tok = Token {
+            kind: TokenKind::TokEnd,
+            start: self.length,
+            end: self.length,
+        };
+        self.errors.push(ParseError {
+            source: None,
+            pos: (0, 0),
+            msg: format!(
                 "expression recursion limit exceeded: {}",
                 self.max_recursion_depth
-            );
-            self.errors.push(ParseError {
-                source: None,
-                pos: (0, 0),
-                msg,
-                expr_id: 0,
-                source_info: None,
-            });
+            ),
+            expr_id: 0,
+            source_info: None,
+        });
+        false
+    }
+
+    fn parse_expr(&mut self) -> IdedExpr {
+        if self.is_recovery_limit_exceeded() || !self.check_depth(self.recursion_depth) {
             return IdedExpr::default();
         }
         self.recursion_depth += 1;
@@ -1592,8 +1600,32 @@ impl<'a> PrattParserWorker<'a> {
         expr
     }
 
+    // A container adds no operator level, but a later operator applies to
+    // its deepest element, which needn't be the last one.
+    fn parse_element(&mut self) -> IdedExpr {
+        let previous = self.operand_depth;
+        let expr = self.parse_expr();
+        self.operand_depth = previous.max(self.operand_depth);
+        expr
+    }
+
+    fn push_operator(&mut self, lhs_depth: usize) -> bool {
+        let depth = lhs_depth.max(self.operand_depth);
+        // Like the ANTLR visitor, allow one operator even at limit zero.
+        if !self.check_depth(depth) {
+            return false;
+        }
+        self.operand_depth = depth + 1;
+        true
+    }
+
     fn parse_binary_and_ternary(&mut self, min_prec: u8) -> IdedExpr {
-        let mut lhs = self.parse_selector_chain();
+        self.operand_depth = 0;
+        let lhs = self.parse_selector_chain();
+        self.parse_binary_tail(lhs, min_prec)
+    }
+
+    fn parse_binary_tail(&mut self, mut lhs: IdedExpr, min_prec: u8) -> IdedExpr {
         loop {
             let tok = self.peek_tok.kind;
             if tok == TokenKind::TokQuestion && min_prec == 0 {
@@ -1613,7 +1645,11 @@ impl<'a> PrattParserWorker<'a> {
 
             let op_tok = self.next_token();
             let op_id = self.next_id(&op_tok);
+            let lhs_depth = self.operand_depth;
             let rhs = self.parse_binary_and_ternary(op_info.precedence + 1);
+            if !self.push_operator(lhs_depth) {
+                return IdedExpr::default();
+            }
             lhs = IdedExpr {
                 id: op_id,
                 expr: Expr::Call(CallExpr {
@@ -1629,14 +1665,19 @@ impl<'a> PrattParserWorker<'a> {
     fn parse_ternary(&mut self, lhs: IdedExpr) -> IdedExpr {
         let q_tok = self.next_token();
         let op_id = self.next_id(&q_tok);
+        let condition_depth = self.operand_depth;
         let true_expr = self.parse_binary_and_ternary(1);
+        let depth = condition_depth.max(self.operand_depth);
         if !self.expect(
             TokenKind::TokColon,
             "expected ':' in conditional expression",
         ) {
             return lhs;
         }
-        let false_expr = self.parse_binary_and_ternary(0);
+        let false_expr = self.parse_expr();
+        if !self.push_operator(depth) {
+            return IdedExpr::default();
+        }
         IdedExpr {
             id: op_id,
             expr: Expr::Call(CallExpr {
@@ -1655,7 +1696,10 @@ impl<'a> PrattParserWorker<'a> {
         };
         while self.peek_tok.kind == op_info.kind {
             let op_tok = self.next_token();
+            // Logical chains are balanced or variadic.
+            let depth = self.operand_depth;
             let rhs = self.parse_binary_and_ternary(op_info.precedence + 1);
+            self.operand_depth = depth.max(self.operand_depth);
             let op_id = self.next_id(&op_tok);
             l.add_term(op_id, rhs);
         }
@@ -1682,7 +1726,9 @@ impl<'a> PrattParserWorker<'a> {
         mut lhs: IdedExpr,
         mut can_be_struct_name: bool,
     ) -> IdedExpr {
+        let mut in_type_name = false;
         loop {
+            let lhs_depth = self.operand_depth;
             match self.peek_tok.kind {
                 TokenKind::TokDot => {
                     let dot_tok = self.next_token();
@@ -1731,21 +1777,12 @@ impl<'a> PrattParserWorker<'a> {
                         let lparen = self.next_token();
                         let call_id = self.next_id(&lparen);
                         let args = self.parse_arguments(TokenKind::TokRightParen);
-                        if let Some(expr) =
-                            self.expand_macro(call_id, &field, Some(lhs.clone()), args.clone())
-                        {
-                            lhs = expr;
-                        } else {
-                            lhs = IdedExpr {
-                                id: call_id,
-                                expr: Expr::Call(CallExpr {
-                                    target: Some(Box::new(lhs)),
-                                    func_name: field,
-                                    args,
-                                }),
-                            };
+                        if !self.push_operator(lhs_depth) {
+                            return IdedExpr::default();
                         }
+                        lhs = self.call_or_macro(call_id, field, Some(lhs), args);
                         can_be_struct_name = false;
+                        continue;
                     } else {
                         let dot_id = self.next_id(&dot_tok);
                         lhs = IdedExpr {
@@ -1757,6 +1794,17 @@ impl<'a> PrattParserWorker<'a> {
                             }),
                         };
                         can_be_struct_name = can_be_struct_name && !is_quoted;
+                    }
+                    // Only look ahead at the limit. The dots in pkg.sub.Msg{}
+                    // belong to the type name, not to a chain of selections.
+                    if can_be_struct_name
+                        && !in_type_name
+                        && lhs_depth >= usize::from(self.max_recursion_depth)
+                    {
+                        in_type_name = self.is_struct_creation_ahead();
+                    }
+                    if !in_type_name && !self.push_operator(lhs_depth) {
+                        return IdedExpr::default();
                     }
                 }
                 TokenKind::TokLeftBracket => {
@@ -1771,6 +1819,9 @@ impl<'a> PrattParserWorker<'a> {
                         }
                     }
                     let index = self.parse_expr();
+                    if !self.push_operator(lhs_depth) {
+                        return IdedExpr::default();
+                    }
                     self.expect(TokenKind::TokRightBracket, "expected ']'");
                     let op_name = if optional {
                         operators::OPT_INDEX
@@ -1791,32 +1842,41 @@ impl<'a> PrattParserWorker<'a> {
                     if !can_be_struct_name {
                         return lhs;
                     }
-                    if let Some(struct_name) = self.extract_struct_name(&lhs) {
-                        let peek = self.peek_tok;
-                        let obj_id = self.next_id(&peek);
-                        lhs = self.parse_struct(obj_id, struct_name);
-                        can_be_struct_name = false;
-                    } else {
-                        return lhs;
-                    }
+                    let peek = self.peek_tok;
+                    let Some(struct_name) = self.extract_struct_name(lhs) else {
+                        return self.report_error(&peek, "expected struct name".to_string());
+                    };
+                    let obj_id = self.next_id(&peek);
+                    in_type_name = false;
+                    self.operand_depth = 0;
+                    lhs = self.parse_struct(obj_id, struct_name);
+                    can_be_struct_name = false;
                 }
                 _ => return lhs,
             }
         }
     }
 
-    fn extract_struct_name(&mut self, expr: &IdedExpr) -> Option<String> {
-        match &expr.expr {
-            Expr::Ident(name) => {
-                self.delete_id(expr.id);
-                Some(name.clone())
+    // Consume the selects from the outside in so dropping the old tree is iterative too.
+    fn extract_struct_name(&mut self, mut expr: IdedExpr) -> Option<String> {
+        let mut fields = Vec::new();
+        loop {
+            self.delete_id(expr.id);
+            match expr.expr {
+                Expr::Select(sel) if !sel.test => {
+                    fields.push(sel.field);
+                    expr = *sel.operand;
+                }
+                Expr::Ident(mut name) => {
+                    name.reserve(fields.iter().map(|field| field.len() + 1).sum());
+                    for field in fields.into_iter().rev() {
+                        name.push('.');
+                        name.push_str(&field);
+                    }
+                    return Some(name);
+                }
+                _ => return None,
             }
-            Expr::Select(sel) if !sel.test => {
-                self.delete_id(expr.id);
-                let prefix = self.extract_struct_name(&sel.operand)?;
-                Some(format!("{}.{}", prefix, sel.field))
-            }
-            _ => None,
         }
     }
 
@@ -1847,7 +1907,7 @@ impl<'a> PrattParserWorker<'a> {
                 break;
             }
             let field_id = self.next_id(&colon_tok);
-            let val = self.parse_expr();
+            let val = self.parse_element();
             fields.push(IdedEntryExpr {
                 id: field_id,
                 expr: EntryExpr::StructField(StructFieldExpr {
@@ -1872,6 +1932,19 @@ impl<'a> PrattParserWorker<'a> {
         }
     }
 
+    fn parse_negative_literal(&mut self, minus: Token) -> IdedExpr {
+        // One literal spans both tokens, including any whitespace between them.
+        let id = self.next_id(&Token {
+            end: self.peek_tok.end,
+            ..minus
+        });
+        if self.peek_tok.kind == TokenKind::TokInt {
+            self.parse_negative_int_literal(id)
+        } else {
+            self.parse_negative_double_literal(id)
+        }
+    }
+
     fn parse_unary_ops(&mut self) -> IdedExpr {
         let first_op = self.next_token();
         let op_type = first_op.kind;
@@ -1885,12 +1958,7 @@ impl<'a> PrattParserWorker<'a> {
             && (self.peek_tok.kind == TokenKind::TokInt
                 || self.peek_tok.kind == TokenKind::TokFloat)
         {
-            let op_id = self.next_id(&first_op);
-            let mut lhs = if self.peek_tok.kind == TokenKind::TokInt {
-                self.parse_negative_int_literal(op_id)
-            } else {
-                self.parse_negative_double_literal(op_id)
-            };
+            let mut lhs = self.parse_negative_literal(first_op);
             let tok = self.peek_tok.kind;
             if tok == TokenKind::TokDot
                 || tok == TokenKind::TokLeftBracket
@@ -1920,12 +1988,8 @@ impl<'a> PrattParserWorker<'a> {
         let mut operand =
             if op_type == TokenKind::TokExclamation && self.peek_tok.kind == TokenKind::TokMinus {
                 let minus_tok = self.next_token();
-                let minus_id = self.next_id(&minus_tok);
-                if self.peek_tok.kind == TokenKind::TokInt {
-                    let lit = self.parse_negative_int_literal(minus_id);
-                    self.parse_selector_chain_tail(lit, false)
-                } else if self.peek_tok.kind == TokenKind::TokFloat {
-                    let lit = self.parse_negative_double_literal(minus_id);
+                if matches!(self.peek_tok.kind, TokenKind::TokInt | TokenKind::TokFloat) {
+                    let lit = self.parse_negative_literal(minus_tok);
                     self.parse_selector_chain_tail(lit, false)
                 } else {
                     self.report_error(&minus_tok, "unexpected '-'".to_string());
@@ -1941,78 +2005,42 @@ impl<'a> PrattParserWorker<'a> {
             } else {
                 operators::LOGICAL_NOT.to_string()
             };
-            operand = self.global_call_or_macro(op.id, op_name, vec![operand]);
+            operand = self.call_or_macro(op.id, op_name, None, vec![operand]);
         }
         operand
     }
 
-    fn count_grouping_parentheses(&mut self) -> usize {
-        if self.peek_tok.kind != TokenKind::TokLeftParen {
-            return 0;
-        }
-        let saved = self.lexer.save_position();
-
-        let mut leading_open_parens = 1;
-        let mut tok = self.next_significant_token(false);
-        while tok.kind == TokenKind::TokLeftParen {
-            leading_open_parens += 1;
-            tok = self.next_significant_token(false);
-        }
-        if leading_open_parens == 1 {
-            self.lexer.restore_position(saved);
-            return 1;
-        }
-        let mut open_parens = leading_open_parens;
-        let mut consecutive_leading_closed = 0;
-        while open_parens > 0 {
-            if tok.kind == TokenKind::TokEnd || tok.kind == TokenKind::TokError {
-                self.lexer.restore_position(saved);
-                return 1;
+    fn parse_group(&mut self) -> IdedExpr {
+        // Parse a run of opening parentheses in one frame. Each closing paren
+        // can leave a selector or operator inside the next enclosing group.
+        let outer_depth = self.recursion_depth;
+        while self.peek_tok.kind == TokenKind::TokLeftParen {
+            if !self.check_depth(self.recursion_depth) {
+                self.recursion_depth = outer_depth;
+                return IdedExpr::default();
             }
-            match tok.kind {
-                TokenKind::TokLeftParen => {
-                    open_parens += 1;
-                    consecutive_leading_closed = 0;
-                }
-                TokenKind::TokRightParen => {
-                    if leading_open_parens == open_parens {
-                        leading_open_parens -= 1;
-                        consecutive_leading_closed += 1;
-                    } else {
-                        consecutive_leading_closed = 0;
-                    }
-                    open_parens -= 1;
-                }
-                _ => {
-                    consecutive_leading_closed = 0;
-                }
+            self.next_token();
+            self.recursion_depth += 1;
+        }
+        let mut expr = self.parse_binary_and_ternary(0);
+        while self.recursion_depth > outer_depth {
+            self.recursion_depth -= 1;
+            if !self.expect(TokenKind::TokRightParen, "expected ')'") {
+                continue;
             }
-            if open_parens > 0 {
-                tok = self.next_significant_token(false);
+            if self.recursion_depth > outer_depth && self.peek_tok.kind != TokenKind::TokRightParen
+            {
+                expr = self.parse_selector_chain_tail(expr, false);
+                expr = self.parse_binary_tail(expr, 0);
             }
         }
-        self.lexer.restore_position(saved);
-        if consecutive_leading_closed > 1 {
-            consecutive_leading_closed
-        } else {
-            1
-        }
+        expr
     }
 
     fn parse_primary(&mut self, can_be_struct_name: &mut bool) -> IdedExpr {
         *can_be_struct_name = false;
         match self.peek_tok.kind {
-            TokenKind::TokLeftParen => {
-                let grouping_count = self.count_grouping_parentheses();
-                for _ in 0..grouping_count {
-                    self.next_token();
-                }
-                let expr = self.parse_expr();
-                for _ in 0..grouping_count {
-                    self.expect(TokenKind::TokRightParen, "expected ')'");
-                }
-                expr
-            }
+            TokenKind::TokLeftParen => self.parse_group(),
             TokenKind::TokNull => {
                 let tok = self.next_token();
                 let id = self.next_id(&tok);
@@ -2087,7 +2115,7 @@ impl<'a> PrattParserWorker<'a> {
             if optional {
                 optionals.push(elems.len());
             }
-            let elem = self.parse_expr();
+            let elem = self.parse_element();
             elems.push(elem);
             if self.peek_tok.kind == TokenKind::TokComma {
                 self.next_token();
@@ -2124,13 +2152,13 @@ impl<'a> PrattParserWorker<'a> {
                 }
             }
             let entry_id = self.alloc_id();
-            let key = self.parse_expr();
+            let key = self.parse_element();
             let colon_tok = self.peek_tok;
             if !self.expect(TokenKind::TokColon, "expected ':' in map entry") {
                 break;
             }
             self.set_token_location(entry_id, &colon_tok);
-            let val = self.parse_expr();
+            let val = self.parse_element();
             entries.push(IdedEntryExpr {
                 id: entry_id,
                 expr: EntryExpr::MapEntry(MapEntryExpr {
@@ -2190,7 +2218,7 @@ impl<'a> PrattParserWorker<'a> {
             let call_id = self.next_id(&lparen);
             let args = self.parse_arguments(TokenKind::TokRightParen);
             *can_be_struct_name = false;
-            return self.global_call_or_macro(call_id, name, args);
+            return self.call_or_macro(call_id, name, None, args);
         }
         *can_be_struct_name = !is_quoted;
         let target_tok = if leading_dot { first_tok } else { id_tok };
@@ -2202,10 +2230,11 @@ impl<'a> PrattParserWorker<'a> {
     }
 
     fn parse_arguments(&mut self, close_tok: TokenKind) -> Vec<IdedExpr> {
+        self.operand_depth = 0;
         let mut args = Vec::new();
         if self.peek_tok.kind != close_tok && self.peek_tok.kind != TokenKind::TokEnd {
             loop {
-                args.push(self.parse_expr());
+                args.push(self.parse_element());
                 if self.peek_tok.kind == TokenKind::TokComma {
                     self.next_token();
                     if self.peek_tok.kind == close_tok {
@@ -2243,17 +2272,20 @@ impl<'a> PrattParserWorker<'a> {
     fn parse_negative_int_literal(&mut self, op_id: u64) -> IdedExpr {
         let tok = self.next_token();
         let text = self.token_text(&tok);
-        let val = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-            i64::from_str_radix(hex, 16).map(|v| -v)
-        } else {
-            format!("-{text}").parse::<i64>()
+        let (digits, radix) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            Some(hex) => (hex, 16),
+            None => (text, 10),
         };
-        match val {
-            Ok(v) => IdedExpr {
+        // The magnitude of i64::MIN fits in u64, but not i64.
+        let value = u64::from_str_radix(digits, radix)
+            .ok()
+            .and_then(|n| i64::try_from(-i128::from(n)).ok());
+        match value {
+            Some(v) => IdedExpr {
                 id: op_id,
                 expr: Expr::Literal(LiteralValue::Int(v.into())),
             },
-            Err(_) => self.report_error(&tok, "invalid int literal".to_string()),
+            None => self.report_error(&tok, "invalid int literal".to_string()),
         }
     }
 
@@ -2533,6 +2565,257 @@ mod tests {
 
         "#;
         assert!(Parser::new().parse(expression).is_ok());
+    }
+
+    #[test]
+    fn negative_integer_boundaries() {
+        for src in [
+            "-0x8000000000000000",
+            "-0X8000000000000000",
+            "-9223372036854775808",
+        ] {
+            let expr = Parser::new().parse(src).unwrap();
+            assert_eq!(
+                expr.expr,
+                Expr::Literal(LiteralValue::Int(i64::MIN.into())),
+                "{src}"
+            );
+        }
+        for src in [
+            "-0x8000000000000001",
+            "-9223372036854775809",
+            "0x8000000000000000",
+        ] {
+            assert!(Parser::new().parse(src).is_err(), "{src}");
+        }
+    }
+
+    #[test]
+    fn declined_macros_preserve_the_call() {
+        use crate::parser::Macro;
+
+        let mut parser = Parser::new();
+        parser.macros = Arc::new(Macros::from_iter([
+            Macro::global("f", 1, |_, _, _| Ok(None)),
+            Macro::receiver("g", 1, |_, _, _| Ok(None)),
+        ]));
+        let src = "f(x).g(f(y)).g(z)";
+        assert_eq!(
+            parser.parse(src).unwrap(),
+            Parser::new().parse(src).unwrap()
+        );
+    }
+
+    #[test]
+    fn macro_limit_includes_the_expansion() {
+        let parse = |src, limit| Parser::new().max_expression_node_count(limit).parse(src);
+        // The call, identifier and select take three IDs. has adds a test select.
+        assert!(parse("has(a.b)", 4).is_ok());
+        assert!(parse("has(a.b)", 3).is_err());
+        for src in [
+            "a.exists(x, x == 1)",
+            "a.all(x, x > 1)",
+            "[1,2,3].map(x, x*x)",
+        ] {
+            let err = parse(src, 10).unwrap_err();
+            assert!(
+                err.errors[0]
+                    .msg
+                    .contains("expression count exceeds limit of 10"),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn macro_limit_allows_exactly_as_many_ids_as_configured() {
+        let mut parser = Parser::new();
+        parser.macros = Arc::new(Macros::from_iter([crate::parser::Macro::global(
+            "f",
+            1,
+            |_, _, _| Ok(None),
+        )]));
+        assert!(parser
+            .clone()
+            .max_expression_node_count(2)
+            .parse("f(x)")
+            .is_ok());
+        assert!(parser.max_expression_node_count(1).parse("f(x)").is_err());
+    }
+
+    #[test]
+    fn qualified_struct_name_reuses_the_identifier_id() {
+        let name = format!(".{}Message", "pkg.sub.".repeat(64));
+        let src = format!("{name}{{field: 42}}");
+        let expr = Parser::new().parse(&src).unwrap();
+        assert_eq!(expr.id, 1);
+        let Expr::Struct(msg) = expr.expr else {
+            panic!("expected a struct")
+        };
+        assert_eq!(msg.type_name, name);
+        assert_eq!(msg.entries[0].id, 2);
+    }
+
+    #[test]
+    fn nested_groups_and_conditionals_use_the_recursion_budget() {
+        for src in [
+            "(((1)))",
+            "((1 + (2)))",
+            "a ? b : c ? d : e ? f : g",
+            "has(((a.b)))",
+        ] {
+            assert!(
+                Parser::new().max_recursion_depth(3).parse(src).is_ok(),
+                "{src}"
+            );
+            let err = Parser::new().max_recursion_depth(2).parse(src).unwrap_err();
+            assert_eq!(err.errors.len(), 1, "{src}");
+            assert_eq!(
+                err.errors[0].msg, "expression recursion limit exceeded: 3",
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn groups_resume_at_the_outer_operator() {
+        for src in [
+            "(((a).b[0]).f(x) + c) * d",
+            "((a ? b : c) ? d : e)",
+            "((a) + (b) * c)",
+            "((a && b) || c)",
+        ] {
+            let expected = crate::parser::Parser::new().parse(src).unwrap();
+            assert_eq!(Parser::new().parse(src).unwrap(), expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn default_operator_limit_matches_antlr() {
+        for n in [96, 97] {
+            let src = format!("a{}", ".b".repeat(n));
+            let expected = crate::parser::Parser::new().parse(&src).is_ok();
+            assert_eq!(Parser::new().parse(&src).is_ok(), expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn operator_chains_match_antlr_at_the_limit() {
+        for (base, suffix) in [
+            ("1", " + 1"),
+            ("1", " < 1"),
+            ("a", ".b"),
+            ("a", ".f()"),
+            ("a", "[0]"),
+            ("[1]", ".map(x, x)"),
+        ] {
+            for n in [11, 12] {
+                let src = format!("{base}{}", suffix.repeat(n));
+                let result = Parser::new().max_recursion_depth(10).parse(&src);
+                let antlr = crate::parser::Parser::new()
+                    .max_recursion_depth(10)
+                    .parse(&src);
+                assert_eq!(result.is_ok(), antlr.is_ok(), "{src}");
+                if n == 12 {
+                    let errors = result.unwrap_err().errors;
+                    assert_eq!(errors.len(), 1);
+                    assert_eq!(errors[0].msg, "expression recursion limit exceeded: 11");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn operator_depth_uses_the_deepest_operand() {
+        // Four operators on the deepest path. Grouping, containers, logical
+        // chains and qualified type names don't add operator levels.
+        for src in [
+            "x + (a.b.c.d)",
+            "(a.b.c.d) + x",
+            "x[a.b.c.d]",
+            "x.f(a.b.c.d, 1)",
+            "a.b.c.d.f(1)",
+            "f(a.b.c.d, 1).e",
+            "[a.b.c.d, 1][0]",
+            "{a.b.c.d: 1, 2: 3}[0]",
+            "{1: a.b.c.d, 2: 3}[1]",
+            "a.b.c.d.e.Msg{f: a.b.c.d, g: 1}.e",
+            "(x && a.b.c.d && y).e",
+            "(a.b.c.d || x).e",
+            "a.b.c.d ? x : y",
+            "x ? a.b.c.d : y",
+            "x ? y : a.b.c.d",
+            "x.?a[?0].b.c",
+            "-a.b.c.d + x",
+        ] {
+            let parse = |limit| {
+                Parser::new()
+                    .enable_optional_syntax(true)
+                    .max_recursion_depth(limit)
+                    .parse(src)
+            };
+            assert!(parse(3).is_ok(), "{src}");
+            assert!(parse(2).is_err(), "{src}");
+        }
+    }
+
+    #[test]
+    fn independent_depth_budgets() {
+        let parse = |src| Parser::new().max_recursion_depth(3).parse(src);
+        assert!(parse("(((a.b.c.d.e)))").is_ok());
+        assert!(parse("a.b.c.d.e + 1").is_err());
+        assert!(parse("a.b.c.d.e.f.Msg{}.x.y.z.a.b").is_err());
+    }
+
+    #[test]
+    fn negative_literal_offsets_include_the_number() {
+        for (src, id, start) in [
+            ("-42", 1, 0),
+            ("- 0x2a", 1, 0),
+            ("-1.25", 1, 0),
+            ("!-1", 2, 1),
+            ("!- 1.5", 2, 1),
+        ] {
+            let mut worker = PrattParserWorker::new(Parser::new(), src);
+            worker.parse().unwrap();
+            assert_eq!(
+                worker.helper.source_info.offset_for(id),
+                Some((start, src.len() as u32)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_columns_count_characters_and_preserve_trailing_lines() {
+        for (src, pos) in [
+            ("'é' + )", (1, 7)),
+            ("'é' + has(7)", (1, 11)),
+            ("'🦀' +", (1, 6)),
+            ("a ==\n", (2, 1)),
+            ("a ==\r\n", (2, 1)),
+            ("a ==\n\n", (3, 1)),
+        ] {
+            let err = Parser::new().parse(src).unwrap_err();
+            assert_eq!(err.errors[0].pos, pos, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn unexpected_character_reports_one_error_per_code_point() {
+        for (src, pos) in [
+            ("a + é", (1, 5)),
+            ("a +\n  界", (2, 3)),
+            ("'é' + 🦀", (1, 7)),
+        ] {
+            let err = Parser::new()
+                .error_recovery_limit(1)
+                .parse(src)
+                .unwrap_err();
+            assert_eq!(err.errors.len(), 1, "{src:?}: {err}");
+            assert_eq!(err.errors[0].pos, pos, "{src:?}");
+            assert_eq!(err.errors[0].msg, "unexpected character");
+        }
     }
 
     #[test]
