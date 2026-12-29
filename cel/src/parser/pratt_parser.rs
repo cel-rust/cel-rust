@@ -1168,7 +1168,7 @@ struct PrattParserWorker<'a> {
     lexer: Lexer<'a>,
     curr_tok: Token,
     peek_tok: Token,
-    recursion_depth: u16,
+    recursion_depth: usize,
     recursion_limit_exceeded: bool,
     error_count: u32,
     max_recursion_depth: u16,
@@ -1375,6 +1375,9 @@ impl<'a> PrattParserWorker<'a> {
     }
 
     fn expect(&mut self, kind: TokenKind, msg: &str) -> bool {
+        if self.recursion_limit_exceeded {
+            return false;
+        }
         if self.peek_tok.kind == kind {
             self.next_token();
             return true;
@@ -1481,6 +1484,9 @@ impl<'a> PrattParserWorker<'a> {
         mut target: Option<IdedExpr>,
         mut args: Vec<IdedExpr>,
     ) -> IdedExpr {
+        if self.recursion_limit_exceeded {
+            return IdedExpr::default();
+        }
         if let Some(m) = self.macros.find(&func_name, target.as_ref(), &args) {
             // IDs start at one. The expander can allocate more, even on the last call.
             let limit = self.max_expression_node_count as u64;
@@ -1564,23 +1570,34 @@ impl<'a> PrattParserWorker<'a> {
         text.to_string()
     }
 
-    fn parse_expr(&mut self) -> IdedExpr {
-        if self.recursion_limit_exceeded || self.is_recovery_limit_exceeded() {
-            return IdedExpr::default();
+    fn check_depth(&mut self, depth: usize) -> bool {
+        if self.recursion_limit_exceeded {
+            return false;
         }
-        if self.recursion_depth > self.max_recursion_depth {
-            self.recursion_limit_exceeded = true;
-            let msg = format!(
+        if depth <= usize::from(self.max_recursion_depth) {
+            return true;
+        }
+        self.recursion_limit_exceeded = true;
+        self.peek_tok = Token {
+            kind: TokenKind::TokEnd,
+            start: self.length,
+            end: self.length,
+        };
+        self.errors.push(ParseError {
+            source: None,
+            pos: (0, 0),
+            msg: format!(
                 "expression recursion limit exceeded: {}",
                 self.max_recursion_depth
-            );
-            self.errors.push(ParseError {
-                source: None,
-                pos: (0, 0),
-                msg,
-                expr_id: 0,
-                source_info: None,
-            });
+            ),
+            expr_id: 0,
+            source_info: None,
+        });
+        false
+    }
+
+    fn parse_expr(&mut self) -> IdedExpr {
+        if self.is_recovery_limit_exceeded() || !self.check_depth(self.recursion_depth) {
             return IdedExpr::default();
         }
         self.recursion_depth += 1;
@@ -1590,7 +1607,11 @@ impl<'a> PrattParserWorker<'a> {
     }
 
     fn parse_binary_and_ternary(&mut self, min_prec: u8) -> IdedExpr {
-        let mut lhs = self.parse_selector_chain();
+        let lhs = self.parse_selector_chain();
+        self.parse_binary_tail(lhs, min_prec)
+    }
+
+    fn parse_binary_tail(&mut self, mut lhs: IdedExpr, min_prec: u8) -> IdedExpr {
         loop {
             let tok = self.peek_tok.kind;
             if tok == TokenKind::TokQuestion && min_prec == 0 {
@@ -1633,7 +1654,7 @@ impl<'a> PrattParserWorker<'a> {
         ) {
             return lhs;
         }
-        let false_expr = self.parse_binary_and_ternary(0);
+        let false_expr = self.parse_expr();
         IdedExpr {
             id: op_id,
             expr: Expr::Call(CallExpr {
@@ -1937,73 +1958,37 @@ impl<'a> PrattParserWorker<'a> {
         operand
     }
 
-    fn count_grouping_parentheses(&mut self) -> usize {
-        if self.peek_tok.kind != TokenKind::TokLeftParen {
-            return 0;
-        }
-        let saved = self.lexer.save_position();
-
-        let mut leading_open_parens = 1;
-        let mut tok = self.next_significant_token(false);
-        while tok.kind == TokenKind::TokLeftParen {
-            leading_open_parens += 1;
-            tok = self.next_significant_token(false);
-        }
-        if leading_open_parens == 1 {
-            self.lexer.restore_position(saved);
-            return 1;
-        }
-        let mut open_parens = leading_open_parens;
-        let mut consecutive_leading_closed = 0;
-        while open_parens > 0 {
-            if tok.kind == TokenKind::TokEnd || tok.kind == TokenKind::TokError {
-                self.lexer.restore_position(saved);
-                return 1;
+    fn parse_group(&mut self) -> IdedExpr {
+        // Parse a run of opening parentheses in one frame. Each closing paren
+        // can leave a selector or operator inside the next enclosing group.
+        let outer_depth = self.recursion_depth;
+        while self.peek_tok.kind == TokenKind::TokLeftParen {
+            if !self.check_depth(self.recursion_depth) {
+                self.recursion_depth = outer_depth;
+                return IdedExpr::default();
             }
-            match tok.kind {
-                TokenKind::TokLeftParen => {
-                    open_parens += 1;
-                    consecutive_leading_closed = 0;
-                }
-                TokenKind::TokRightParen => {
-                    if leading_open_parens == open_parens {
-                        leading_open_parens -= 1;
-                        consecutive_leading_closed += 1;
-                    } else {
-                        consecutive_leading_closed = 0;
-                    }
-                    open_parens -= 1;
-                }
-                _ => {
-                    consecutive_leading_closed = 0;
-                }
+            self.next_token();
+            self.recursion_depth += 1;
+        }
+        let mut expr = self.parse_binary_and_ternary(0);
+        while self.recursion_depth > outer_depth {
+            self.recursion_depth -= 1;
+            if !self.expect(TokenKind::TokRightParen, "expected ')'") {
+                continue;
             }
-            if open_parens > 0 {
-                tok = self.next_significant_token(false);
+            if self.recursion_depth > outer_depth && self.peek_tok.kind != TokenKind::TokRightParen
+            {
+                expr = self.parse_selector_chain_tail(expr, false);
+                expr = self.parse_binary_tail(expr, 0);
             }
         }
-        self.lexer.restore_position(saved);
-        if consecutive_leading_closed > 1 {
-            consecutive_leading_closed
-        } else {
-            1
-        }
+        expr
     }
 
     fn parse_primary(&mut self, can_be_struct_name: &mut bool) -> IdedExpr {
         *can_be_struct_name = false;
         match self.peek_tok.kind {
-            TokenKind::TokLeftParen => {
-                let grouping_count = self.count_grouping_parentheses();
-                for _ in 0..grouping_count {
-                    self.next_token();
-                }
-                let expr = self.parse_expr();
-                for _ in 0..grouping_count {
-                    self.expect(TokenKind::TokRightParen, "expected ')'");
-                }
-                expr
-            }
+            TokenKind::TokLeftParen => self.parse_group(),
             TokenKind::TokNull => {
                 let tok = self.next_token();
                 let id = self.next_id(&tok);
@@ -2616,6 +2601,40 @@ mod tests {
         };
         assert_eq!(msg.type_name, name);
         assert_eq!(msg.entries[0].id, 2);
+    }
+
+    #[test]
+    fn nested_groups_and_conditionals_use_the_recursion_budget() {
+        for src in [
+            "(((1)))",
+            "((1 + (2)))",
+            "a ? b : c ? d : e ? f : g",
+            "has(((a.b)))",
+        ] {
+            assert!(
+                Parser::new().max_recursion_depth(3).parse(src).is_ok(),
+                "{src}"
+            );
+            let err = Parser::new().max_recursion_depth(2).parse(src).unwrap_err();
+            assert_eq!(err.errors.len(), 1, "{src}");
+            assert_eq!(
+                err.errors[0].msg, "expression recursion limit exceeded: 2",
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn groups_resume_at_the_outer_operator() {
+        for src in [
+            "(((a).b[0]).f(x) + c) * d",
+            "((a ? b : c) ? d : e)",
+            "((a) + (b) * c)",
+            "((a && b) || c)",
+        ] {
+            let expected = crate::parser::Parser::new().parse(src).unwrap();
+            assert_eq!(Parser::new().parse(src).unwrap(), expected, "{src}");
+        }
     }
 
     #[test]
