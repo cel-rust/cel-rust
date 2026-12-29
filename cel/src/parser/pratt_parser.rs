@@ -710,6 +710,9 @@ impl<'a> Lexer<'a> {
                     self.consume_ident()
                 } else {
                     self.advance(1);
+                    while !self.source.is_char_boundary(self.pos) {
+                        self.advance(1);
+                    }
                     self.set_error(start, self.pos, "unexpected character".to_string())
                 }
             }
@@ -2795,6 +2798,23 @@ mod tests {
         ] {
             let err = Parser::new().parse(src).unwrap_err();
             assert_eq!(err.errors[0].pos, pos, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn unexpected_character_reports_one_error_per_code_point() {
+        for (src, pos) in [
+            ("a + é", (1, 5)),
+            ("a +\n  界", (2, 3)),
+            ("'é' + 🦀", (1, 7)),
+        ] {
+            let err = Parser::new()
+                .error_recovery_limit(1)
+                .parse(src)
+                .unwrap_err();
+            assert_eq!(err.errors.len(), 1, "{src:?}: {err}");
+            assert_eq!(err.errors[0].pos, pos, "{src:?}");
+            assert_eq!(err.errors[0].msg, "unexpected character");
         }
     }
 
