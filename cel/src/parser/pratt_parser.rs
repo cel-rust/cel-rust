@@ -2243,17 +2243,20 @@ impl<'a> PrattParserWorker<'a> {
     fn parse_negative_int_literal(&mut self, op_id: u64) -> IdedExpr {
         let tok = self.next_token();
         let text = self.token_text(&tok);
-        let val = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-            i64::from_str_radix(hex, 16).map(|v| -v)
-        } else {
-            format!("-{text}").parse::<i64>()
+        let (digits, radix) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            Some(hex) => (hex, 16),
+            None => (text, 10),
         };
-        match val {
-            Ok(v) => IdedExpr {
+        // The magnitude of i64::MIN fits in u64, but not i64.
+        let value = u64::from_str_radix(digits, radix)
+            .ok()
+            .and_then(|n| i64::try_from(-i128::from(n)).ok());
+        match value {
+            Some(v) => IdedExpr {
                 id: op_id,
                 expr: Expr::Literal(LiteralValue::Int(v.into())),
             },
-            Err(_) => self.report_error(&tok, "invalid int literal".to_string()),
+            None => self.report_error(&tok, "invalid int literal".to_string()),
         }
     }
 
@@ -2533,6 +2536,29 @@ mod tests {
 
         "#;
         assert!(Parser::new().parse(expression).is_ok());
+    }
+
+    #[test]
+    fn negative_integer_boundaries() {
+        for src in [
+            "-0x8000000000000000",
+            "-0X8000000000000000",
+            "-9223372036854775808",
+        ] {
+            let expr = Parser::new().parse(src).unwrap();
+            assert_eq!(
+                expr.expr,
+                Expr::Literal(LiteralValue::Int(i64::MIN.into())),
+                "{src}"
+            );
+        }
+        for src in [
+            "-0x8000000000000001",
+            "-9223372036854775809",
+            "0x8000000000000000",
+        ] {
+            assert!(Parser::new().parse(src).is_err(), "{src}");
+        }
     }
 
     #[test]
