@@ -1775,32 +1775,39 @@ impl<'a> PrattParserWorker<'a> {
                     if !can_be_struct_name {
                         return lhs;
                     }
-                    if let Some(struct_name) = self.extract_struct_name(&lhs) {
-                        let peek = self.peek_tok;
-                        let obj_id = self.next_id(&peek);
-                        lhs = self.parse_struct(obj_id, struct_name);
-                        can_be_struct_name = false;
-                    } else {
-                        return lhs;
-                    }
+                    let peek = self.peek_tok;
+                    let Some(struct_name) = self.extract_struct_name(lhs) else {
+                        return self.report_error(&peek, "expected struct name".to_string());
+                    };
+                    let obj_id = self.next_id(&peek);
+                    lhs = self.parse_struct(obj_id, struct_name);
+                    can_be_struct_name = false;
                 }
                 _ => return lhs,
             }
         }
     }
 
-    fn extract_struct_name(&mut self, expr: &IdedExpr) -> Option<String> {
-        match &expr.expr {
-            Expr::Ident(name) => {
-                self.delete_id(expr.id);
-                Some(name.clone())
+    // Consume the selects from the outside in so dropping the old tree is iterative too.
+    fn extract_struct_name(&mut self, mut expr: IdedExpr) -> Option<String> {
+        let mut fields = Vec::new();
+        loop {
+            self.delete_id(expr.id);
+            match expr.expr {
+                Expr::Select(sel) if !sel.test => {
+                    fields.push(sel.field);
+                    expr = *sel.operand;
+                }
+                Expr::Ident(mut name) => {
+                    name.reserve(fields.iter().map(|field| field.len() + 1).sum());
+                    for field in fields.into_iter().rev() {
+                        name.push('.');
+                        name.push_str(&field);
+                    }
+                    return Some(name);
+                }
+                _ => return None,
             }
-            Expr::Select(sel) if !sel.test => {
-                self.delete_id(expr.id);
-                let prefix = self.extract_struct_name(&sel.operand)?;
-                Some(format!("{}.{}", prefix, sel.field))
-            }
-            _ => None,
         }
     }
 
@@ -2596,6 +2603,19 @@ mod tests {
             .parse("f(x)")
             .is_ok());
         assert!(parser.max_expression_node_count(1).parse("f(x)").is_err());
+    }
+
+    #[test]
+    fn qualified_struct_name_reuses_the_identifier_id() {
+        let name = format!(".{}Message", "pkg.sub.".repeat(64));
+        let src = format!("{name}{{field: 42}}");
+        let expr = Parser::new().parse(&src).unwrap();
+        assert_eq!(expr.id, 1);
+        let Expr::Struct(msg) = expr.expr else {
+            panic!("expected a struct")
+        };
+        assert_eq!(msg.type_name, name);
+        assert_eq!(msg.entries[0].id, 2);
     }
 
     #[test]
