@@ -1556,10 +1556,7 @@ impl Value {
                 let name = strct.type_name.clone();
                 let struct_type = ctx
                     .find_struct(&name)
-                    .ok_or(ExecutionError::UnexpectedType {
-                        got: name.to_owned(),
-                        want: "known struct".to_owned(),
-                    })?;
+                    .ok_or_else(|| ExecutionError::UnknownStructType(Arc::new(name.clone())))?;
                 let mut fields = std::collections::BTreeMap::new();
                 for entry in &strct.entries {
                     match &entry.expr {
@@ -5797,10 +5794,9 @@ mod tests {
             let result = program.execute(&Context::default());
             assert_eq!(
                 result,
-                Err(ExecutionError::UnexpectedType {
-                    got: String::from("cel.MyStruct"),
-                    want: String::from("known struct")
-                })
+                Err(ExecutionError::UnknownStructType(Arc::new(
+                    "cel.MyStruct".to_string()
+                )))
             );
         }
 
@@ -5824,10 +5820,9 @@ mod tests {
             let mut env = Env::stdlib();
             env.add_type(types::Type::new_struct_type("cel.MyStruct"))
                 .unwrap();
-            let unknown = Err(ExecutionError::UnexpectedType {
-                got: String::from("cel.MyStruct"),
-                want: String::from("known struct"),
-            });
+            let unknown = Err(ExecutionError::UnknownStructType(Arc::new(
+                "cel.MyStruct".to_string(),
+            )));
             assert_eq!(program.execute(&Context::with_env(Arc::new(env))), unknown);
 
             let mut env = Env::stdlib();
