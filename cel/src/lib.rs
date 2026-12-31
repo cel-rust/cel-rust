@@ -158,6 +158,10 @@ pub enum ExecutionError {
     /// method, or function.
     #[error("Undeclared reference to '{0}'")]
     UndeclaredReference(Arc<String>),
+    /// Indicates that a struct literal, e.g. `acme.Account{}`, named a type that
+    /// is not registered as a [`StructType`].
+    #[error("Unknown struct type '{0}'")]
+    UnknownStructType(Arc<String>),
     /// Indicates that a function expected to be called as a method, or to be
     /// called with at least one parameter.
     #[error("Missing argument or target")]
